@@ -622,6 +622,7 @@ def run_video_search(
         raise
 
     crops_dir = results_dir / "matching_faces"
+    full_frames_dir = results_dir / "matching_full_frames"
     annotated_video_path = results_dir / "annotated_video.mp4"
     writer = None
     top_matches: list[
@@ -635,6 +636,7 @@ def run_video_search(
             float,
             tuple[int, int, int, int],
             Any,
+            Any,
         ]
     ] = []
     frame_number = 0
@@ -647,6 +649,7 @@ def run_video_search(
 
     try:
         crops_dir.mkdir()
+        full_frames_dir.mkdir()
         while True:
             success, frame = capture.read()
             if not success:
@@ -751,6 +754,7 @@ def run_video_search(
                             detection.confidence,
                             detection.bounding_box,
                             face_crops[face_index].copy(),
+                            frame.copy(),
                         )
                         if len(top_matches) < args.top_k:
                             heapq.heappush(top_matches, candidate)
@@ -770,7 +774,7 @@ def run_video_search(
         sorted(top_matches, key=lambda item: (item[0], item[1]), reverse=True),
         start=1,
     ):
-        score, _, matched_frame, timestamp, face_number, _, _, _, crop = match
+        score, _, matched_frame, timestamp, face_number, _, _, bounding_box, crop, full_frame = match
         crop_path = (
             crops_dir
             / f"frame_{matched_frame:08d}_face_{face_number:03d}_"
@@ -778,6 +782,24 @@ def run_video_search(
         )
         if not cv2.imwrite(str(crop_path), crop):
             raise OSError(f"Could not save matching face crop: {crop_path}")
+        x1, y1, x2, y2 = bounding_box
+        cv2.rectangle(full_frame, (x1, y1), (x2 - 1, y2 - 1), (0, 255, 0), 3)
+        cv2.putText(
+            full_frame,
+            f"Similarity: {score:.4f}",
+            (x1, max(25, y1 - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 0),
+            2,
+        )
+
+        full_frame_path = (
+            full_frames_dir
+            / f"frame_{matched_frame:08d}_similarity_{score:.4f}.jpg"
+        )
+        if not cv2.imwrite(str(full_frame_path), full_frame):
+            raise OSError(f"Could not save full frame: {full_frame_path}")
         print(
             f"{rank}. frame={matched_frame} timestamp={timestamp} "
             f"similarity={score:.6f} crop={crop_path}"
