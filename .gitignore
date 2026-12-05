@@ -31,3 +31,25 @@ results_test2/
 # System files
 .DS_Store
 Thumbs.db
+
+
+# Local backend files
+backend/.env
+backend/data/
+
+# Frontend dependencies
+frontend/node_modules/
+
+# Generated RetinaFace output
+RetinaFace/output/
+
+# Model checkpoints
+checkpoints/
+resnet15/checkpoints/
+
+# Generated results
+results/
+results_test2/
+final_cctv_results/
+resnet15/official_results/
+RetinaFace/output/
