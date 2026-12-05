@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import uuid
@@ -222,119 +223,142 @@ def choose_checkpoint() -> Path:
     )
 
 
-# Process CCTV video
-def run_video_job(
-    job_id: str,
-    query_path: Path,
-    video_path: Path,
-    top_k: int,
-    frame_interval: int,
-) -> None:
+# Process long CCTV recordings in resumable segments
+def video_duration(path: Path) -> float:
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    return float(probe.stdout.strip())
 
+
+def timestamp_seconds(value: str) -> float | None:
+    try:
+        parts = [float(x) for x in value.split(":")]
+        total = 0.0
+        for part in parts:
+            total = total * 60 + part
+        return total
+    except (TypeError, ValueError):
+        return None
+
+
+def format_timestamp(value: float) -> str:
+    hours = int(value // 3600)
+    minutes = int((value % 3600) // 60)
+    seconds = value % 60
+    return f"{hours:02d}:{minutes:02d}:{seconds:06.3f}"
+
+
+def run_video_job(job_id: str, resume: bool = False) -> None:
     job_dir = JOBS_ROOT / job_id
     result_dir = RESULTS_ROOT / job_id
-
     job = read_job(job_id)
-
-    job.update(
-        status="processing",
-        started_at=datetime.now(timezone.utc).isoformat(),
-    )
-
+    query_path = Path(job["query_path"])
+    video_path = Path(job["video_path"])
+    chunk_seconds = int(job.get("chunk_seconds", 600))
+    job.update(status="processing", error=None,
+               started_at=datetime.now(timezone.utc).isoformat())
     write_job(job_dir, job)
 
     try:
-
+        if not query_path.is_file() or not video_path.is_file():
+            raise FileNotFoundError("Original query image or CCTV video is missing.")
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            raise RuntimeError("FFmpeg and FFprobe are required for large-video processing. Install FFmpeg and add it to PATH.")
         checkpoint = choose_checkpoint()
-
-        command = [
-            sys.executable,
-            str(SCRIPT),
-            "--query-image",
-            str(query_path),
-            "--video",
-            str(video_path),
-            "--checkpoint",
-            str(checkpoint),
-            "--top-k",
-            str(top_k),
-            "--frame-interval",
-            str(frame_interval),
-            "--results-dir",
-            str(result_dir),
+        duration = video_duration(video_path)
+        total_chunks = max(1, int((duration + chunk_seconds - 1) // chunk_seconds))
+        chunks = job.get("chunks") or [
+            {"index": i, "start_seconds": i * chunk_seconds,
+             "duration_seconds": min(chunk_seconds, duration - i * chunk_seconds),
+             "status": "pending", "candidates": []}
+            for i in range(total_chunks)
         ]
-
-        completed = subprocess.run(
-            command,
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-
-        output = (
-            completed.stdout or ""
-        ) + "\n" + (
-            completed.stderr or ""
-        )
-
-        candidates = []
-
-        pattern = re.compile(
-            r"^(\d+)\. frame=(\d+) timestamp=([^ ]+) similarity=([0-9.]+) crop=(.+)$",
-            re.MULTILINE,
-        )
-
-        for match in pattern.finditer(output):
-
-            crop_path = Path(match.group(5).strip())
-
-            try:
-                crop_url = (
-                    "/artifacts/"
-                    + crop_path.resolve()
-                    .relative_to(RESULTS_ROOT)
-                    .as_posix()
+        job.update(duration_seconds=duration, total_chunks=total_chunks,
+                   chunks=chunks, completed_chunks=sum(x["status"] == "completed" for x in chunks))
+        write_job(job_dir, job)
+        all_logs = []
+        for item in chunks:
+            if item["status"] == "completed":
+                continue
+            index = item["index"]
+            start = item["start_seconds"]
+            segment_duration = item["duration_seconds"]
+            chunk_dir = job_dir / "segments"
+            chunk_dir.mkdir(exist_ok=True)
+            segment_path = chunk_dir / f"segment_{index:05d}.mp4"
+            chunk_results = result_dir / f"segment_{index:05d}"
+            chunk_results.mkdir(parents=True, exist_ok=True)
+            item["status"] = "processing"
+            job.update(current_chunk=index + 1, current_chunk_start=format_timestamp(start))
+            write_job(job_dir, job)
+            if not segment_path.is_file():
+                subprocess.run(
+                    ["ffmpeg", "-y", "-ss", str(start), "-i", str(video_path),
+                     "-t", str(segment_duration), "-map", "0:v:0", "-map", "0:a?",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                     "-c:a", "aac", "-movflags", "+faststart", str(segment_path)],
+                    capture_output=True, text=True, check=True,
                 )
-
-            except ValueError:
-                crop_url = None
-
-            candidates.append({
-                "rank": int(match.group(1)),
-                "frame": int(match.group(2)),
-                "timestamp": match.group(3),
-                "similarity": float(match.group(4)),
-                "crop_url": crop_url,
-            })
-
-        if completed.returncode != 0:
-            raise RuntimeError(
-                output[-12000:] or "Video search failed."
+            command = [
+                sys.executable, str(SCRIPT), "--query-image", str(query_path),
+                "--video", str(segment_path), "--checkpoint", str(checkpoint),
+                "--top-k", str(job["top_k"]), "--frame-interval",
+                str(job["frame_interval"]), "--results-dir", str(chunk_results),
+            ]
+            completed = subprocess.run(command, cwd=ROOT, capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace")
+            output = (completed.stdout or "") + "\n" + (completed.stderr or "")
+            all_logs.append(f"SEGMENT {index + 1}/{total_chunks}\n{output[-5000:]}")
+            if completed.returncode != 0:
+                item["status"] = "failed"
+                item["error"] = output[-4000:]
+                job["output_summary"] = "\n".join(all_logs)[-16000:]
+                write_job(job_dir, job)
+                raise RuntimeError(f"Segment {index + 1} failed: {output[-1500:]}")
+            candidates = []
+            pattern = re.compile(
+                r"^(\d+)\. frame=(\d+) timestamp=([^ ]+) similarity=([0-9.]+) crop=(.+)$",
+                re.MULTILINE,
             )
+            for match in pattern.finditer(output):
+                relative = timestamp_seconds(match.group(3))
+                crop_path = Path(match.group(5).strip())
+                try:
+                    crop_url = "/artifacts/" + crop_path.resolve().relative_to(RESULTS_ROOT).as_posix()
+                except ValueError:
+                    crop_url = None
+                candidates.append({
+                    "rank": int(match.group(1)), "frame": int(match.group(2)),
+                    "timestamp": format_timestamp(start + relative) if relative is not None else match.group(3),
+                    "similarity": float(match.group(4)), "crop_url": crop_url,
+                    "segment": index + 1,
+                })
+            item.update(status="completed", candidates=candidates, error=None)
+            job["completed_chunks"] = sum(x["status"] == "completed" for x in chunks)
+            job["chunks"] = chunks
+            job["candidates"] = sorted(
+                [candidate for part in chunks for candidate in part.get("candidates", [])],
+                key=lambda candidate: candidate["similarity"], reverse=True,
+            )[:int(job["top_k"])]
+            job["output_summary"] = "\n".join(all_logs)[-16000:]
+            write_job(job_dir, job)
 
-        job.update(
-            status="completed",
-            completed_at=datetime.now(timezone.utc).isoformat(),
-            candidates=candidates,
-            output_summary=output[-12000:],
-            annotated_video_url=(
-                f"/artifacts/{job_id}/annotated_video.mp4"
-                if (result_dir / "annotated_video.mp4").is_file()
-                else None
-            ),
-            results_available=result_dir.is_dir(),
-        )
-
+        annotated = []
+        for folder in sorted(result_dir.glob("segment_*")):
+            file = folder / "annotated_video.mp4"
+            if file.is_file():
+                annotated.append("/artifacts/" + file.resolve().relative_to(RESULTS_ROOT).as_posix())
+        job.update(status="completed", completed_at=datetime.now(timezone.utc).isoformat(),
+                   candidates=sorted([candidate for part in chunks for candidate in part.get("candidates", [])],
+                                     key=lambda candidate: candidate["similarity"], reverse=True)[:int(job["top_k"])],
+                   annotated_video_url=annotated[0] if annotated else None,
+                   annotated_video_urls=annotated, output_summary="\n".join(all_logs)[-16000:],
+                   results_available=result_dir.is_dir())
     except Exception as exc:
-
-        job.update(
-            status="failed",
-            error=str(exc),
-        )
-
+        job.update(status="failed", error=str(exc))
     write_job(job_dir, job)
 
 
@@ -371,6 +395,7 @@ async def create_video_search(
     video: UploadFile = File(...),
     top_k: int = Query(default=5, ge=5, le=10),
     frame_interval: int = Query(default=30, ge=1, le=300),
+    chunk_minutes: int = Query(default=10, ge=1, le=60),
 ) -> dict[str, str]:
 
     if not SCRIPT.is_file():
@@ -418,6 +443,9 @@ async def create_video_search(
             "frame_interval": frame_interval,
             "query_image_bytes": image_size,
             "video_bytes": video_size,
+            "query_path": str(query_path),
+            "video_path": str(video_path),
+            "chunk_seconds": chunk_minutes * 60,
             "candidates": [],
             "note": (
                 "Similarity ranks candidates for human review; "
@@ -427,14 +455,7 @@ async def create_video_search(
 
         write_job(job_dir, payload)
 
-        background_tasks.add_task(
-            run_video_job,
-            job_id,
-            query_path,
-            video_path,
-            top_k,
-            frame_interval,
-        )
+        background_tasks.add_task(run_video_job, job_id)
 
         return {
             "job_id": job_id,
@@ -449,6 +470,23 @@ async def create_video_search(
                 item.unlink(missing_ok=True)
 
         raise
+
+
+# Resume failed or interrupted search from unfinished segments
+@app.post(
+    "/api/jobs/{job_id}/resume",
+    dependencies=[Depends(require_admin)],
+)
+def resume_job(job_id: str, background_tasks: BackgroundTasks) -> dict[str, str]:
+    job = read_job(job_id)
+    if job.get("status") == "processing":
+        raise HTTPException(status_code=409, detail="This job is already processing.")
+    if job.get("status") == "completed":
+        raise HTTPException(status_code=409, detail="This job is already completed.")
+    job["status"] = "queued"
+    write_job(JOBS_ROOT / job_id, job)
+    background_tasks.add_task(run_video_job, job_id, True)
+    return {"job_id": job_id, "status": "queued"}
 
 
 # Get search job status
