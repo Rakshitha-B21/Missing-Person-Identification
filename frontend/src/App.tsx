@@ -37,7 +37,7 @@ export default function App() {
     setBusy(true);
     try {
       const body=new FormData();body.append("query_image",query);body.append("video",video);
-      const r=await fetch(`${API}/api/search/video?top_k=${topK}&frame_interval=${interval}`,{method:"POST",headers,body});
+      const r=await fetch(`${API}/api/search/video?top_k=${topK}&frame_interval=${interval}&chunk_minutes=10`,{method:"POST",headers,body});
       const data=await r.json();if(!r.ok)throw new Error(data.detail||"Search could not be started");
       setJobId(data.job_id);setJob({job_id:data.job_id,status:data.status,candidates:[]});setTab("results");
     } catch(err){setError(err instanceof Error?err.message:"Upload failed");} finally{setBusy(false);}
