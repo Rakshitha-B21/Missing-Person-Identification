@@ -52,6 +52,7 @@ MAX_VIDEO_BYTES = int(
 )
 
 CHUNK_BYTES = 1024 * 1024
+ACTIVE_JOBS: set[str] = set()
 
 
 # Create required directories
@@ -252,6 +253,7 @@ def format_timestamp(value: float) -> str:
 
 
 def run_video_job(job_id: str, resume: bool = False) -> None:
+    ACTIVE_JOBS.add(job_id)
     job_dir = JOBS_ROOT / job_id
     result_dir = RESULTS_ROOT / job_id
     job = read_job(job_id)
@@ -360,6 +362,7 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
     except Exception as exc:
         job.update(status="failed", error=str(exc))
     write_job(job_dir, job)
+    ACTIVE_JOBS.discard(job_id)
 
 
 # Health check
@@ -479,7 +482,7 @@ async def create_video_search(
 )
 def resume_job(job_id: str, background_tasks: BackgroundTasks) -> dict[str, str]:
     job = read_job(job_id)
-    if job.get("status") == "processing":
+    if job.get("status") == "processing" and job_id in ACTIVE_JOBS:
         raise HTTPException(status_code=409, detail="This job is already processing.")
     if job.get("status") == "completed":
         raise HTTPException(status_code=409, detail="This job is already completed.")
