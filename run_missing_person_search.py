@@ -85,10 +85,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="CCTV video to search instead of an image gallery.",
     )
     parser.add_argument(
-        "--frame-interval",
+        "--sample-seconds",
         type=positive_int,
-        default=30,
-        help="Process every Nth video frame (default: 30).",
+        default=60,
+        help="Analyze one video frame every N seconds (default: 60).",
     )
     parser.add_argument(
         "--results-dir",
@@ -622,148 +622,72 @@ def run_video_search(
         raise
 
     crops_dir = results_dir / "matching_faces"
-    annotated_video_path = results_dir / "annotated_video.mp4"
-    writer = None
     top_matches: list[
-        tuple[
-            float,
-            int,
-            int,
-            str,
-            int,
-            int,
-            float,
-            tuple[int, int, int, int],
-            Any,
-        ]
+        tuple[float, int, int, str, int, int, float, tuple[int, int, int, int], Any]
     ] = []
-    frame_number = 0
     sampled_frames = 0
     faces_detected = 0
     match_counter = 0
     fps = float(capture.get(cv2.CAP_PROP_FPS))
-    frame_width = 0
-    frame_height = 0
+    if not math.isfinite(fps) or fps <= 0:
+        capture.release()
+        raise ValueError("Could not determine the CCTV video's frame rate.")
 
+    sample_seconds = args.sample_seconds
     try:
         crops_dir.mkdir()
+        sample_time = 0.0
         while True:
+            # Seek directly to each sample timestamp; do not analyze every frame.
+            capture.set(cv2.CAP_PROP_POS_MSEC, sample_time * 1000.0)
             success, frame = capture.read()
             if not success:
                 break
-            frame_number += 1
-
-            height, width = frame.shape[:2]
-            if writer is None:
-                frame_width, frame_height = width, height
-                output_fps = fps if math.isfinite(fps) and fps > 0 else 25.0
-                writer = cv2.VideoWriter(
-                    str(annotated_video_path),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
-                    output_fps,
-                    (frame_width, frame_height),
+            sampled_frames += 1
+            frame_number = max(1, int(round(sample_time * fps)) + 1)
+            detections = detect_faces(frame, args.detection_threshold)
+            faces_detected += len(detections)
+            face_tensors, face_crops, face_records = [], [], []
+            for face_number, detection in enumerate(detections, start=1):
+                face_crop = extract_face_crop(
+                    frame, detection, crop_face, align_face,
+                    args.margin_x, args.margin_y,
                 )
-                if not writer.isOpened():
-                    raise OSError(
-                        f"Could not create annotated video: {annotated_video_path}"
-                    )
-            elif (width, height) != (frame_width, frame_height):
-                raise ValueError(
-                    f"Video frame size changed at frame {frame_number}; "
-                    "cannot write a consistent annotated video."
+                if face_crop is None:
+                    continue
+                rgb_face = cv2.cvtColor(face_crop, cv2.COLOR_BGR2RGB)
+                face_tensors.append(transform(Image.fromarray(rgb_face)))
+                face_crops.append(face_crop)
+                face_records.append((face_number, detection))
+
+            if face_tensors:
+                frame_embeddings = embed_images(model, torch.stack(face_tensors))
+                similarities = F.cosine_similarity(
+                    query_embeddings.unsqueeze(1),
+                    frame_embeddings.unsqueeze(0), dim=2,
                 )
-
-            annotated = frame.copy()
-            if (frame_number - 1) % args.frame_interval == 0:
-                sampled_frames += 1
-                detections = detect_faces(frame, args.detection_threshold)
-                faces_detected += len(detections)
-                face_tensors = []
-                face_crops = []
-                face_records = []
-
-                for face_number, detection in enumerate(detections, start=1):
-                    face_crop = extract_face_crop(
-                        frame,
-                        detection,
-                        crop_face,
-                        align_face,
-                        args.margin_x,
-                        args.margin_y,
+                best_scores, best_query_indices = similarities.max(dim=0)
+                for face_index, (face_number, detection) in enumerate(face_records):
+                    score = float(best_scores[face_index].item())
+                    query_face_number = query_face_numbers[
+                        int(best_query_indices[face_index].item())
+                    ]
+                    match_counter += 1
+                    candidate = (
+                        score, match_counter, frame_number,
+                        format_timestamp(sample_time), face_number,
+                        query_face_number, detection.confidence,
+                        detection.bounding_box, face_crops[face_index].copy(),
                     )
-                    if face_crop is None:
-                        continue
-                    rgb_face = cv2.cvtColor(face_crop, cv2.COLOR_BGR2RGB)
-                    face_tensors.append(
-                        transform(Image.fromarray(rgb_face))
-                    )
-                    face_crops.append(face_crop)
-                    face_records.append((face_number, detection))
-
-                if face_tensors:
-                    frame_embeddings = embed_images(
-                        model, torch.stack(face_tensors)
-                    )
-                    similarities = F.cosine_similarity(
-                        query_embeddings.unsqueeze(1),
-                        frame_embeddings.unsqueeze(0),
-                        dim=2,
-                    )
-                    best_scores, best_query_indices = similarities.max(dim=0)
-
-                    for face_index, (face_number, detection) in enumerate(
-                        face_records
-                    ):
-                        score = float(best_scores[face_index].item())
-                        query_face_number = query_face_numbers[
-                            int(best_query_indices[face_index].item())
-                        ]
-                        x1, y1, x2, y2 = detection.bounding_box
-                        top_left = (max(0, x1), max(0, y1))
-                        bottom_right = (max(0, x2 - 1), max(0, y2 - 1))
-                        cv2.rectangle(
-                            annotated, top_left, bottom_right, (0, 255, 0), 2
-                        )
-                        cv2.putText(
-                            annotated,
-                            f"similarity {score:.4f}",
-                            (top_left[0], max(20, top_left[1] - 8)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.6,
-                            (0, 255, 0),
-                            2,
-                            cv2.LINE_AA,
-                        )
-
-                        match_counter += 1
-                        timestamp_seconds = (
-                            (frame_number - 1) / fps
-                            if math.isfinite(fps) and fps > 0
-                            else float(capture.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0
-                        )
-                        candidate = (
-                            score,
-                            match_counter,
-                            frame_number,
-                            format_timestamp(timestamp_seconds),
-                            face_number,
-                            query_face_number,
-                            detection.confidence,
-                            detection.bounding_box,
-                            face_crops[face_index].copy(),
-                        )
-                        if len(top_matches) < args.top_k:
-                            heapq.heappush(top_matches, candidate)
-                        elif score > top_matches[0][0]:
-                            heapq.heapreplace(top_matches, candidate)
-
-            writer.write(annotated)
+                    if len(top_matches) < args.top_k:
+                        heapq.heappush(top_matches, candidate)
+                    elif score > top_matches[0][0]:
+                        heapq.heapreplace(top_matches, candidate)
+            sample_time += sample_seconds
     finally:
         capture.release()
-        if writer is not None:
-            writer.release()
 
-    if frame_number == 0:
+    if sampled_frames == 0:
         raise ValueError(f"No readable frames found in video: {video_path}")
 
     for rank, match in enumerate(
@@ -772,8 +696,7 @@ def run_video_search(
     ):
         score, _, matched_frame, timestamp, face_number, _, _, _, crop = match
         crop_path = (
-            crops_dir
-            / f"frame_{matched_frame:08d}_face_{face_number:03d}_"
+            crops_dir / f"frame_{matched_frame:08d}_face_{face_number:03d}_"
             f"similarity_{score:.4f}.jpg"
         )
         if not cv2.imwrite(str(crop_path), crop):
@@ -783,11 +706,10 @@ def run_video_search(
             f"similarity={score:.6f} crop={crop_path}"
         )
 
-    print(f"Video frames read: {frame_number}")
-    print(f"Frames sampled: {sampled_frames} (every {args.frame_interval} frame(s))")
+    print(f"Video sampled every {sample_seconds} seconds.")
+    print(f"Frames sampled: {sampled_frames}")
     print(f"Faces detected in sampled frames: {faces_detected}")
     print(f"Top matching frames displayed: {len(top_matches)}")
-    print(f"Annotated video: {annotated_video_path}")
     print(f"Matching face crops: {crops_dir}")
     print("Similarity ranks candidates only; they are not verified identities.")
     return 0
