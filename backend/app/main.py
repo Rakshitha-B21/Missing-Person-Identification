@@ -292,7 +292,11 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             chunk_dir.mkdir(exist_ok=True)
             segment_path = chunk_dir / f"segment_{index:05d}.mp4"
             chunk_results = result_dir / f"segment_{index:05d}"
-            chunk_results.mkdir(parents=True, exist_ok=True)
+            # Preserve partial results from failed attempts; retry in a fresh folder.
+            if chunk_results.exists():
+                chunk_results = result_dir / (
+                    f"segment_{index:05d}_retry_{uuid.uuid4().hex[:8]}"
+                )
             item["status"] = "processing"
             job.update(current_chunk=index + 1, current_chunk_start=format_timestamp(start))
             write_job(job_dir, job)
@@ -307,8 +311,8 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             command = [
                 sys.executable, str(SCRIPT), "--query-image", str(query_path),
                 "--video", str(segment_path), "--checkpoint", str(checkpoint),
-                "--top-k", str(job["top_k"]), "--frame-interval",
-                str(job["frame_interval"]), "--results-dir", str(chunk_results),
+                "--top-k", str(job["top_k"]), "--sample-seconds",
+                str(job["sample_seconds"]), "--results-dir", str(chunk_results),
             ]
             completed = subprocess.run(command, cwd=ROOT, capture_output=True,
                                        text=True, encoding="utf-8", errors="replace")
@@ -338,7 +342,12 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                     "similarity": float(match.group(4)), "crop_url": crop_url,
                     "segment": index + 1,
                 })
-            item.update(status="completed", candidates=candidates, error=None)
+            item.update(
+                status="completed",
+                candidates=candidates,
+                results_dir=str(chunk_results.relative_to(RESULTS_ROOT)),
+                error=None,
+            )
             job["completed_chunks"] = sum(x["status"] == "completed" for x in chunks)
             job["chunks"] = chunks
             job["candidates"] = sorted(
@@ -397,7 +406,7 @@ async def create_video_search(
     query_image: UploadFile = File(...),
     video: UploadFile = File(...),
     top_k: int = Query(default=5, ge=5, le=10),
-    frame_interval: int = Query(default=30, ge=1, le=300),
+    sample_seconds: int = Query(default=60, ge=10, le=600),
     chunk_minutes: int = Query(default=10, ge=1, le=60),
 ) -> dict[str, str]:
 
@@ -443,7 +452,7 @@ async def create_video_search(
             "status": "queued",
             "created_at": datetime.now(timezone.utc).isoformat(),
             "top_k": top_k,
-            "frame_interval": frame_interval,
+            "sample_seconds": sample_seconds,
             "query_image_bytes": image_size,
             "video_bytes": video_size,
             "query_path": str(query_path),
