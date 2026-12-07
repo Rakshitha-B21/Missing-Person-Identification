@@ -326,6 +326,7 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             command = [
                 sys.executable, str(SCRIPT), "--query-image", str(query_path),
                 "--video", str(segment_path), "--checkpoint", str(checkpoint),
+                "--input-mode", "detect",
                 "--top-k", str(job["top_k"]), "--sample-seconds",
                 str(job.get("sample_seconds", 60)), "--results-dir", str(chunk_results),
             ]
