@@ -422,7 +422,7 @@ async def create_video_search(
     query_image: UploadFile = File(...),
     video: UploadFile = File(...),
     top_k: int = Query(default=5, ge=5, le=10),
-    sample_seconds: int = Query(default=60, ge=10, le=600),
+    frames_per_minute: int = Query(default=10, ge=1, le=15),
     chunk_minutes: int = Query(default=10, ge=1, le=60),
 ) -> dict[str, str]:
 
@@ -432,6 +432,13 @@ async def create_video_search(
             detail="Search engine script is missing from the repository.",
         )
 
+    if frames_per_minute not in (1, 5, 10, 15):
+        raise HTTPException(
+            status_code=422,
+            detail="frames_per_minute must be 1, 5, 10, or 15.",
+        )
+
+    sample_seconds = 60 // frames_per_minute
     job_id = uuid.uuid4().hex
 
     job_dir = JOBS_ROOT / job_id
@@ -469,6 +476,7 @@ async def create_video_search(
             "created_at": datetime.now(timezone.utc).isoformat(),
             "top_k": top_k,
             "sample_seconds": sample_seconds,
+            "frames_per_minute": frames_per_minute,
             "query_image_bytes": image_size,
             "video_bytes": video_size,
             "query_path": str(query_path),
