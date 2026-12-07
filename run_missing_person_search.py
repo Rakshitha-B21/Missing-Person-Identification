@@ -657,7 +657,17 @@ def run_video_search(
                     continue
                 rgb_face = cv2.cvtColor(face_crop, cv2.COLOR_BGR2RGB)
                 face_tensors.append(transform(Image.fromarray(rgb_face)))
-                face_crops.append(face_crop)
+
+                # Keep a source-resolution crop for review; the aligned 112x112
+                # crop above is used only for model inference.
+                review_result = crop_face(
+                    frame,
+                    detection.bounding_box,
+                    margin_x=args.margin_x,
+                    margin_y=args.margin_y,
+                )
+                review_crop = review_result[0] if review_result is not None else face_crop
+                face_crops.append(review_crop)
                 face_records.append((face_number, detection))
 
             if face_tensors:
