@@ -252,6 +252,20 @@ def format_timestamp(value: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:06.3f}"
 
 
+def video_frame_rate(path: Path) -> float:
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    numerator, denominator = probe.stdout.strip().split("/", 1)
+    rate = float(numerator) / float(denominator)
+    if rate <= 0:
+        raise ValueError("Could not determine the CCTV video's frame rate.")
+    return rate
+
+
 def run_video_job(job_id: str, resume: bool = False) -> None:
     ACTIVE_JOBS.add(job_id)
     job_dir = JOBS_ROOT / job_id
@@ -271,6 +285,7 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             raise RuntimeError("FFmpeg and FFprobe are required for large-video processing. Install FFmpeg and add it to PATH.")
         checkpoint = choose_checkpoint()
         duration = video_duration(video_path)
+        source_fps = video_frame_rate(video_path)
         total_chunks = max(1, int((duration + chunk_seconds - 1) // chunk_seconds))
         chunks = job.get("chunks") or [
             {"index": i, "start_seconds": i * chunk_seconds,
@@ -312,7 +327,7 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                 sys.executable, str(SCRIPT), "--query-image", str(query_path),
                 "--video", str(segment_path), "--checkpoint", str(checkpoint),
                 "--top-k", str(job["top_k"]), "--sample-seconds",
-                str(job["sample_seconds"]), "--results-dir", str(chunk_results),
+                str(job.get("sample_seconds", 60)), "--results-dir", str(chunk_results),
             ]
             completed = subprocess.run(command, cwd=ROOT, capture_output=True,
                                        text=True, encoding="utf-8", errors="replace")
@@ -337,7 +352,8 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                 except ValueError:
                     crop_url = None
                 candidates.append({
-                    "rank": int(match.group(1)), "frame": int(match.group(2)),
+                    "rank": int(match.group(1)),
+                    "frame": int(match.group(2)) + int(round(start * source_fps)),
                     "timestamp": format_timestamp(start + relative) if relative is not None else match.group(3),
                     "similarity": float(match.group(4)), "crop_url": crop_url,
                     "segment": index + 1,
