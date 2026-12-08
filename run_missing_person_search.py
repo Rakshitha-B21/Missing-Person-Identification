@@ -242,18 +242,19 @@ def embed_images(model: ResNet50, images: torch.Tensor) -> torch.Tensor:
 
 
 def preprocess_arcface_face(face: Any) -> torch.Tensor:
-    """Prepare an aligned BGR face for InsightFace w600k_r50 (NCHW, [-1, 1])."""
+    """Prepare an aligned BGR face as RGB NCHW input in [-1, 1] for InsightFace."""
     if face is None or getattr(face, "ndim", 0) != 3 or face.shape[2] != 3:
         raise ValueError("ArcFace requires a valid three-channel aligned face.")
     resized = cv2.resize(face, (112, 112), interpolation=cv2.INTER_LINEAR)
-    normalized = (resized.astype("float32") - 127.5) / 127.5
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    normalized = (rgb.astype("float32") - 127.5) / 127.5
     return torch.from_numpy(normalized.transpose(2, 0, 1).copy())
 
 
 def embed_arcface(
     model: ort.InferenceSession, images: torch.Tensor
 ) -> torch.Tensor:
-    """Generate independent 512-D ArcFace embeddings from aligned BGR faces."""
+    """Generate independent 512-D ArcFace embeddings from aligned RGB tensors."""
     input_name = model.get_inputs()[0].name
     batch = images.detach().cpu().numpy().astype("float32", copy=False)
     output = model.run(None, {input_name: batch})[0]
@@ -765,10 +766,9 @@ def run_video_search(
                         query_face_number, detection.confidence,
                         detection.bounding_box, face_crops[face_index].copy(),
                     )
-                    if len(top_matches) < args.top_k:
-                        heapq.heappush(top_matches, candidate)
-                    elif score > top_matches[0][0]:
-                        heapq.heapreplace(top_matches, candidate)
+                    # Keep every detected face until both models have ranked it.
+                    # Truncating by ResNet50 here would discard ArcFace-only matches.
+                    top_matches.append(candidate)
             sample_time += sample_seconds
     finally:
         capture.release()
@@ -776,10 +776,29 @@ def run_video_search(
     if sampled_frames == 0:
         raise ValueError(f"No readable frames found in video: {video_path}")
 
-    for rank, match in enumerate(
-        sorted(top_matches, key=lambda item: (item[0], item[1]), reverse=True),
-        start=1,
-    ):
+    # Fuse independent model rankings rather than comparing raw cosine scores
+    # from different embedding spaces. Reciprocal Rank Fusion rewards candidates
+    # that rank well in either model without treating their scores as comparable.
+    resnet_order = sorted(
+        range(len(top_matches)), key=lambda index: top_matches[index][0], reverse=True
+    )
+    arcface_order = sorted(
+        range(len(top_matches)), key=lambda index: top_matches[index][1], reverse=True
+    )
+    fused_scores = [0.0] * len(top_matches)
+    rrf_constant = 60
+    for rank, index in enumerate(resnet_order, start=1):
+        fused_scores[index] += 1.0 / (rrf_constant + rank)
+    for rank, index in enumerate(arcface_order, start=1):
+        fused_scores[index] += 1.0 / (rrf_constant + rank)
+
+    ranked_indices = sorted(
+        range(len(top_matches)), key=lambda index: fused_scores[index], reverse=True
+    )[: args.top_k]
+    top_matches = [top_matches[index] for index in ranked_indices]
+
+    print("Candidates ranked using Reciprocal Rank Fusion (ResNet50 + ArcFace).")
+    for rank, match in enumerate(top_matches, start=1):
         score, arcface_score, _, matched_frame, timestamp, face_number, _, _, _, crop = match
         crop_path = (
             crops_dir / f"frame_{matched_frame:08d}_face_{face_number:03d}_"
