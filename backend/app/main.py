@@ -39,6 +39,7 @@ RESULTS_ROOT = DATA_ROOT / "results"
 SCRIPT = ROOT / "run_missing_person_search.py"
 
 DEFAULT_CHECKPOINTS = [
+    ROOT / "checkpoints" / "resnet50_epoch67.pth",
     ROOT / "checkpoints" / "latest_resnet50_epoch.pth",
     ROOT / "resnet15" / "checkpoints" / "resnet50_best_model.pth",
 ]
@@ -323,10 +324,13 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                      "-c:a", "aac", "-movflags", "+faststart", str(segment_path)],
                     capture_output=True, text=True, check=True,
                 )
+            camera_id = re.sub(
+                r"[^A-Za-z0-9_-]+", "_", video_path.stem
+            ).strip("_") or f"camera_{index + 1}"
             command = [
                 sys.executable, str(SCRIPT), "--query-image", str(query_path),
                 "--video", str(segment_path), "--checkpoint", str(checkpoint),
-                "--input-mode", "detect",
+                "--input-mode", "detect", "--camera-id", camera_id,
                 "--top-k", str(job["top_k"]), "--sample-seconds",
                 str(job.get("sample_seconds", 60)), "--results-dir", str(chunk_results),
             ]
@@ -342,12 +346,14 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                 raise RuntimeError(f"Segment {index + 1} failed: {output[-1500:]}")
             candidates = []
             pattern = re.compile(
-                r"^(\d+)\. frame=(\d+) timestamp=([^ ]+) similarity=([0-9.]+) crop=(.+)$",
+                r"^(\d+)\. frame=(\d+) timestamp=([^ ]+) "
+                r"similarity=([0-9.]+) arcface_similarity=([0-9.]+) "
+                r"camera_id=([^ ]+) crop=(.+)$",
                 re.MULTILINE,
             )
             for match in pattern.finditer(output):
                 relative = timestamp_seconds(match.group(3))
-                crop_path = Path(match.group(5).strip())
+                crop_path = Path(match.group(7).strip())
                 try:
                     crop_url = "/artifacts/" + crop_path.resolve().relative_to(RESULTS_ROOT).as_posix()
                 except ValueError:
@@ -356,7 +362,10 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                     "rank": int(match.group(1)),
                     "frame": int(match.group(2)) + int(round(start * source_fps)),
                     "timestamp": format_timestamp(start + relative) if relative is not None else match.group(3),
-                    "similarity": float(match.group(4)), "crop_url": crop_url,
+                    "similarity": float(match.group(4)),
+                    "arcface_similarity": float(match.group(5)),
+                    "camera_id": match.group(6),
+                    "crop_url": crop_url,
                     "segment": index + 1,
                 })
             item.update(
