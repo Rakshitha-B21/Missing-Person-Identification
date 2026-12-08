@@ -6,12 +6,14 @@ import argparse
 import heapq
 import importlib
 import math
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import cv2
+import onnxruntime as ort
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -30,6 +32,7 @@ DEFAULT_CHECKPOINT = (
     PROJECT_ROOT / "resnet15" / "checkpoints" / "resnet50_best_model.pth"
 )
 RETINAFACE_ROOT = PROJECT_ROOT / "RetinaFace"
+ARCFACE_MODEL_PATH = PROJECT_ROOT / "models" / "arcface" / "w600k_r50.onnx"
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 
 
@@ -96,6 +99,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="New directory for video crops and annotated video.",
     )
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument(
+        "--camera-id",
+        default="camera_1",
+        help="Camera identifier attached to returned CCTV candidates.",
+    )
     parser.add_argument("--top-k", type=positive_int, default=10)
     parser.add_argument(
         "--input-mode",
@@ -222,6 +230,7 @@ def extract_face_crop(
 
 
 def embed_images(model: ResNet50, images: torch.Tensor) -> torch.Tensor:
+    """Generate embeddings with the project's trained ResNet50 checkpoint."""
     with torch.no_grad():
         embeddings, _ = model(images)
     if embeddings.ndim != 2 or embeddings.shape[1] != ResNet50.embedding_dim:
@@ -229,7 +238,50 @@ def embed_images(model: ResNet50, images: torch.Tensor) -> torch.Tensor:
             f"Expected {ResNet50.embedding_dim}-dimensional embeddings, "
             f"got {tuple(embeddings.shape)}."
         )
-    return embeddings
+    return F.normalize(embeddings, p=2, dim=1)
+
+
+def preprocess_arcface_face(face: Any) -> torch.Tensor:
+    """Prepare an aligned BGR face for InsightFace w600k_r50 (NCHW, [-1, 1])."""
+    if face is None or getattr(face, "ndim", 0) != 3 or face.shape[2] != 3:
+        raise ValueError("ArcFace requires a valid three-channel aligned face.")
+    resized = cv2.resize(face, (112, 112), interpolation=cv2.INTER_LINEAR)
+    normalized = (resized.astype("float32") - 127.5) / 127.5
+    return torch.from_numpy(normalized.transpose(2, 0, 1).copy())
+
+
+def embed_arcface(
+    model: ort.InferenceSession, images: torch.Tensor
+) -> torch.Tensor:
+    """Generate independent 512-D ArcFace embeddings from aligned BGR faces."""
+    input_name = model.get_inputs()[0].name
+    batch = images.detach().cpu().numpy().astype("float32", copy=False)
+    output = model.run(None, {input_name: batch})[0]
+    embeddings = torch.from_numpy(output).float()
+    if embeddings.ndim != 2 or embeddings.shape[1] != 512:
+        raise RuntimeError(
+            f"Expected 512-dimensional ArcFace embeddings, got {tuple(embeddings.shape)}."
+        )
+    return F.normalize(embeddings, p=2, dim=1)
+
+
+def load_arcface_model() -> ort.InferenceSession:
+    if not ARCFACE_MODEL_PATH.is_file():
+        raise FileNotFoundError(
+            "ArcFace model not found at "
+            f"'{ARCFACE_MODEL_PATH}'. Download InsightFace buffalo_l and place "
+            "w600k_r50.onnx in models/arcface/."
+        )
+    session = ort.InferenceSession(
+        str(ARCFACE_MODEL_PATH),
+        providers=["CPUExecutionProvider"],
+    )
+    input_shape = session.get_inputs()[0].shape
+    if len(input_shape) != 4 or input_shape[1:] != [3, 112, 112]:
+        raise RuntimeError(
+            f"Unexpected ArcFace input shape: {input_shape}; expected [N, 3, 112, 112]."
+        )
+    return session
 
 
 def add_matches(
@@ -534,16 +586,23 @@ def format_timestamp(seconds: float) -> str:
 def build_video_query_embeddings(
     args: argparse.Namespace,
     model: ResNet50,
+    arcface_model: ort.InferenceSession,
     query_path: Path,
     detect_faces: Callable[..., Any],
     crop_face: Callable[..., Any],
     align_face: Callable[..., Any],
-) -> tuple[torch.Tensor, list[int]]:
+) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
     transform = build_transform()
     if args.input_mode == "cropped":
-        return embed_images(
-            model, load_cropped_image(query_path, transform).unsqueeze(0)
-        ), [1]
+        query_rgb = load_cropped_image(query_path, transform).unsqueeze(0)
+        query_bgr = cv2.imread(str(query_path), cv2.IMREAD_COLOR)
+        if query_bgr is None:
+            raise ValueError(f"Could not read query image: {query_path}")
+        return (
+            embed_images(model, query_rgb),
+            embed_arcface(arcface_model, preprocess_arcface_face(query_bgr).unsqueeze(0)),
+            [1],
+        )
 
     query_image = cv2.imread(str(query_path), cv2.IMREAD_COLOR)
     if query_image is None:
@@ -555,29 +614,33 @@ def build_video_query_embeddings(
             "Try a different image or use --input-mode cropped."
         )
 
-    query_tensors = []
-    query_face_numbers = []
+    query_tensors: list[torch.Tensor] = []
+    query_arcface_tensors: list[torch.Tensor] = []
+    query_face_numbers: list[int] = []
     for face_number, detection in enumerate(detections, start=1):
-        tensor = preprocess_face(
-            query_image,
-            detection,
-            transform,
-            crop_face,
-            align_face,
-            args.margin_x,
-            args.margin_y,
+        face = extract_face_crop(
+            query_image, detection, crop_face, align_face,
+            args.margin_x, args.margin_y,
         )
-        if tensor is not None:
-            query_tensors.append(tensor)
-            query_face_numbers.append(face_number)
-    if not query_tensors:
-        raise ValueError(f"No valid face crops could be prepared from '{query_path}'.")
-    return embed_images(model, torch.stack(query_tensors)), query_face_numbers
+        if face is None:
+            continue
+        rgb_face = cv2.cvtColor(face, cv2.COLOR_BGR2RGB)
+        query_tensors.append(transform(Image.fromarray(rgb_face)))
+        query_arcface_tensors.append(preprocess_arcface_face(face))
+        query_face_numbers.append(face_number)
 
+    if not query_tensors:
+        raise ValueError(f"No valid aligned face crops could be prepared from '{query_path}'.")
+    return (
+        embed_images(model, torch.stack(query_tensors)),
+        embed_arcface(arcface_model, torch.stack(query_arcface_tensors)),
+        query_face_numbers,
+    )
 
 def run_video_search(
     args: argparse.Namespace,
     model: ResNet50,
+    arcface_model: ort.InferenceSession,
     query_path: Path,
     video_path: Path,
 ) -> int:
@@ -591,8 +654,11 @@ def run_video_search(
     validate_threshold(args.detection_threshold)
     validate_margins(args.margin_x, args.margin_y)
 
-    query_embeddings, query_face_numbers = build_video_query_embeddings(
-        args, model, query_path, detect_faces, crop_face, align_face
+    query_embeddings, query_arcface_embeddings, query_face_numbers = (
+        build_video_query_embeddings(
+            args, model, arcface_model, query_path,
+            detect_faces, crop_face, align_face,
+        )
     )
     transform = build_transform()
     capture = cv2.VideoCapture(str(video_path))
@@ -623,7 +689,7 @@ def run_video_search(
 
     crops_dir = results_dir / "matching_faces"
     top_matches: list[
-        tuple[float, int, int, str, int, int, float, tuple[int, int, int, int], Any]
+        tuple[float, float, int, int, str, int, int, float, tuple[int, int, int, int], Any]
     ] = []
     sampled_frames = 0
     faces_detected = 0
@@ -647,7 +713,7 @@ def run_video_search(
             frame_number = max(1, int(round(sample_time * fps)) + 1)
             detections = detect_faces(frame, args.detection_threshold)
             faces_detected += len(detections)
-            face_tensors, face_crops, face_records = [], [], []
+            face_tensors, face_arcface_tensors, face_crops, face_records = [], [], [], []
             for face_number, detection in enumerate(detections, start=1):
                 face_crop = extract_face_crop(
                     frame, detection, crop_face, align_face,
@@ -657,6 +723,7 @@ def run_video_search(
                     continue
                 rgb_face = cv2.cvtColor(face_crop, cv2.COLOR_BGR2RGB)
                 face_tensors.append(transform(Image.fromarray(rgb_face)))
+                face_arcface_tensors.append(preprocess_arcface_face(face_crop))
 
                 # Keep a source-resolution crop for review; the aligned 112x112
                 # crop above is used only for model inference.
@@ -672,19 +739,28 @@ def run_video_search(
 
             if face_tensors:
                 frame_embeddings = embed_images(model, torch.stack(face_tensors))
+                frame_arcface_embeddings = embed_arcface(
+                    arcface_model, torch.stack(face_arcface_tensors)
+                )
                 similarities = F.cosine_similarity(
                     query_embeddings.unsqueeze(1),
                     frame_embeddings.unsqueeze(0), dim=2,
                 )
+                arcface_similarities = F.cosine_similarity(
+                    query_arcface_embeddings.unsqueeze(1),
+                    frame_arcface_embeddings.unsqueeze(0), dim=2,
+                )
                 best_scores, best_query_indices = similarities.max(dim=0)
                 for face_index, (face_number, detection) in enumerate(face_records):
                     score = float(best_scores[face_index].item())
-                    query_face_number = query_face_numbers[
-                        int(best_query_indices[face_index].item())
-                    ]
+                    best_query_index = int(best_query_indices[face_index].item())
+                    arcface_score = float(
+                        arcface_similarities[best_query_index, face_index].item()
+                    )
+                    query_face_number = query_face_numbers[best_query_index]
                     match_counter += 1
                     candidate = (
-                        score, match_counter, frame_number,
+                        score, arcface_score, match_counter, frame_number,
                         format_timestamp(sample_time), face_number,
                         query_face_number, detection.confidence,
                         detection.bounding_box, face_crops[face_index].copy(),
@@ -704,7 +780,7 @@ def run_video_search(
         sorted(top_matches, key=lambda item: (item[0], item[1]), reverse=True),
         start=1,
     ):
-        score, _, matched_frame, timestamp, face_number, _, _, _, crop = match
+        score, arcface_score, _, matched_frame, timestamp, face_number, _, _, _, crop = match
         crop_path = (
             crops_dir / f"frame_{matched_frame:08d}_face_{face_number:03d}_"
             f"similarity_{score:.4f}.jpg"
@@ -713,9 +789,11 @@ def run_video_search(
             raise OSError(f"Could not save matching face crop: {crop_path}")
         print(
             f"{rank}. frame={matched_frame} timestamp={timestamp} "
-            f"similarity={score:.6f} crop={crop_path}"
+            f"similarity={score:.6f} arcface_similarity={arcface_score:.6f} "
+            f"camera_id={args.camera_id} crop={crop_path}"
         )
 
+    print(f"Camera ID: {args.camera_id}")
     print(f"Video sampled every {sample_seconds} seconds.")
     print(f"Frames sampled: {sampled_frames}")
     print(f"Faces detected in sampled frames: {faces_detected}")
@@ -736,11 +814,12 @@ def run_search(args: argparse.Namespace) -> int:
         raise ValueError("Provide exactly one of --gallery-dir or --video.")
 
     model = load_model(checkpoint_path)
+    arcface_model = load_arcface_model() if args.video is not None else None
     if args.video is not None:
         video_path = args.video.expanduser().resolve()
         if not video_path.is_file():
             raise FileNotFoundError(f"Video file not found: {video_path}")
-        return run_video_search(args, model, query_path, video_path)
+        return run_video_search(args, model, arcface_model, query_path, video_path)
 
     gallery_dir = args.gallery_dir.expanduser().resolve()
     if not gallery_dir.is_dir():
