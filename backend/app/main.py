@@ -348,12 +348,12 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             pattern = re.compile(
                 r"^(\d+)\. frame=(\d+) timestamp=([^ ]+) "
                 r"similarity=([0-9.]+) arcface_similarity=([0-9.]+) "
-                r"camera_id=([^ ]+) crop=(.+)$",
+                r"fusion_score=([0-9.]+) camera_id=([^ ]+) crop=(.+)$",
                 re.MULTILINE,
             )
             for match in pattern.finditer(output):
                 relative = timestamp_seconds(match.group(3))
-                crop_path = Path(match.group(7).strip())
+                crop_path = Path(match.group(8).strip())
                 try:
                     crop_url = "/artifacts/" + crop_path.resolve().relative_to(RESULTS_ROOT).as_posix()
                 except ValueError:
@@ -364,7 +364,8 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                     "timestamp": format_timestamp(start + relative) if relative is not None else match.group(3),
                     "similarity": float(match.group(4)),
                     "arcface_similarity": float(match.group(5)),
-                    "camera_id": match.group(6),
+                    "fusion_score": float(match.group(6)),
+                    "camera_id": match.group(7),
                     "crop_url": crop_url,
                     "segment": index + 1,
                 })
@@ -376,10 +377,10 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             )
             job["completed_chunks"] = sum(x["status"] == "completed" for x in chunks)
             job["chunks"] = chunks
-            job["candidates"] = sorted(
+            job["candidates"] = rank_distinct_sightings(
                 [candidate for part in chunks for candidate in part.get("candidates", [])],
-                key=lambda candidate: candidate["similarity"], reverse=True,
-            )[:int(job["top_k"])]
+                int(job["top_k"]),
+            )
             job["output_summary"] = "\n".join(all_logs)[-16000:]
             write_job(job_dir, job)
 
@@ -389,8 +390,10 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             if file.is_file():
                 annotated.append("/artifacts/" + file.resolve().relative_to(RESULTS_ROOT).as_posix())
         job.update(status="completed", completed_at=datetime.now(timezone.utc).isoformat(),
-                   candidates=sorted([candidate for part in chunks for candidate in part.get("candidates", [])],
-                                     key=lambda candidate: candidate["similarity"], reverse=True)[:int(job["top_k"])],
+                   candidates=rank_distinct_sightings(
+                       [candidate for part in chunks for candidate in part.get("candidates", [])],
+                       int(job["top_k"]),
+                   ),
                    annotated_video_url=annotated[0] if annotated else None,
                    annotated_video_urls=annotated, output_summary="\n".join(all_logs)[-16000:],
                    results_available=result_dir.is_dir())
@@ -398,6 +401,35 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
         job.update(status="failed", error=str(exc))
     write_job(job_dir, job)
     ACTIVE_JOBS.discard(job_id)
+
+
+def rank_distinct_sightings(candidates: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+    """Rank fused results and suppress near-duplicate sightings on one camera.
+
+    The 30-second window is a presentation heuristic, not persistent tracking.
+    """
+    ordered = sorted(candidates, key=lambda item: float(item.get("fusion_score", 0.0)), reverse=True)
+    selected: list[dict[str, Any]] = []
+    for candidate in ordered:
+        seconds = timestamp_seconds(str(candidate.get("timestamp", "")))
+        camera = str(candidate.get("camera_id", "unknown"))
+        duplicate = False
+        if seconds is not None:
+            for existing in selected:
+                if str(existing.get("camera_id", "unknown")) != camera:
+                    continue
+                other = timestamp_seconds(str(existing.get("timestamp", "")))
+                if other is not None and abs(seconds - other) <= 30:
+                    duplicate = True
+                    break
+        if duplicate:
+            continue
+        item = dict(candidate)
+        item["rank"] = len(selected) + 1
+        selected.append(item)
+        if len(selected) >= top_k:
+            break
+    return selected
 
 
 # Health check
