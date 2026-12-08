@@ -806,9 +806,11 @@ def run_video_search(
         )
         if not cv2.imwrite(str(crop_path), crop):
             raise OSError(f"Could not save matching face crop: {crop_path}")
+        fusion_score = fused_scores[ranked_indices[rank - 1]]
         print(
             f"{rank}. frame={matched_frame} timestamp={timestamp} "
             f"similarity={score:.6f} arcface_similarity={arcface_score:.6f} "
+            f"fusion_score={fusion_score:.8f} "
             f"camera_id={args.camera_id} crop={crop_path}"
         )
 
