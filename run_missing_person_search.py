@@ -615,6 +615,20 @@ def build_video_query_embeddings(
             "Try a different image or use --input-mode cropped."
         )
 
+    # A reference photograph should represent one person. If the photo contains
+    # background faces, use only the largest detected face instead of allowing
+    # any small background face to trigger a CCTV match.
+    detections = [
+        max(
+            detections,
+            key=lambda detection: max(
+                0, detection.bounding_box[2] - detection.bounding_box[0]
+            ) * max(
+                0, detection.bounding_box[3] - detection.bounding_box[1]
+            ),
+        )
+    ]
+
     query_tensors: list[torch.Tensor] = []
     query_arcface_tensors: list[torch.Tensor] = []
     query_face_numbers: list[int] = []
@@ -792,12 +806,34 @@ def run_video_search(
     for rank, index in enumerate(arcface_order, start=1):
         fused_scores[index] += 1.0 / (rrf_constant + rank)
 
+    # Do not return a candidate that is highly ranked by only one model.
+    # Keep the overlap of each model's strongest candidates; if the models do
+    # not agree, abstain rather than presenting an arbitrary top-ranked face.
+    consensus_limit = max(10, min(50, math.ceil(len(top_matches) * 0.05)))
+    resnet_top = set(resnet_order[:consensus_limit])
+    arcface_top = set(arcface_order[:consensus_limit])
+    consensus_indices = resnet_top & arcface_top
+    if not consensus_indices:
+        print(
+            "No reliable consensus candidates: ResNet50 and ArcFace did not "
+            "rank any face in their shared top-candidate set. No match returned."
+        )
+        print(f"Camera ID: {args.camera_id}")
+        print(f"Video sampled every {sample_seconds} seconds.")
+        print(f"Frames sampled: {sampled_frames}")
+        print(f"Faces detected in sampled frames: {faces_detected}")
+        print("Use a clearer reference photo or denser CCTV sampling, then review again.")
+        return 0
+
     ranked_indices = sorted(
-        range(len(top_matches)), key=lambda index: fused_scores[index], reverse=True
+        consensus_indices, key=lambda index: fused_scores[index], reverse=True
     )[: args.top_k]
     top_matches = [top_matches[index] for index in ranked_indices]
 
-    print("Candidates ranked using Reciprocal Rank Fusion (ResNet50 + ArcFace).")
+    print(
+        "Candidates ranked using Reciprocal Rank Fusion (ResNet50 + ArcFace) "
+        "after cross-model consensus filtering."
+    )
     for rank, match in enumerate(top_matches, start=1):
         score, arcface_score, _, matched_frame, timestamp, face_number, _, _, _, crop = match
         crop_path = (
