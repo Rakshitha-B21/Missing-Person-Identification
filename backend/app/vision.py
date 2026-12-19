@@ -1,10 +1,10 @@
 """Inference only. No alternate weights or training paths."""
 
+import hashlib
 import os
-
-from threading import RLock
 from functools import lru_cache
 from pathlib import Path
+from threading import RLock
 
 import cv2
 import numpy as np
@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / os.getenv(
     "MISSING_PERSON_CHECKPOINT", "checkpoints/resnet50_epoch67.pth"
 )
+# Pin the supplied epoch-67 artifact, including its training metadata.
+CHECKPOINT_SHA256 = "36f4e9c4a10b38b00ecfb3e59259e33a7840a6c76212a260b44b6101ce3c7359"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 
@@ -57,12 +59,19 @@ def restore(path):
         if "epoch" in payload and int(payload["epoch"]) != 67:
             raise Invalid("Expected epoch 67.")
         state = {k.removeprefix("module."): v for k, v in state.items()}
-        # Training-only heads do not participate in feature extraction.
-        for head in ("classifier", "arcface"):
-            for suffix in ("weight", "bias"):
-                state.pop(f"{head}.{suffix}", None)
-        model = ResNet50(pretrained=False)
+        # Validate the original classifier too, then omit training logits at inference.
+        weight = state.get("classifier.weight")
+        classes = weight.shape[0] if weight is not None else None
+        if (
+            "identity_to_label" in payload
+            and len(payload["identity_to_label"]) != classes
+        ):
+            raise Invalid("Training label count and classifier disagree.")
+        model = ResNet50(num_classes=classes, pretrained=False)
         model.load_state_dict(state, strict=True)
+        if any(not torch.isfinite(t).all() for t in model.state_dict().values()):
+            raise Invalid("Checkpoint contains non-finite parameters.")
+        model.classifier = None
         model.to(DEVICE).eval()
         validate(
             embed_images(
@@ -81,9 +90,21 @@ def restore(path):
         ) from e
 
 
+def verified_model():
+    if not CHECKPOINT.is_file():
+        raise Invalid("Missing checkpoints/resnet50_epoch67.pth.")
+    with CHECKPOINT.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != CHECKPOINT_SHA256:
+        raise Invalid(
+            "Checkpoint checksum mismatch. Restore the original epoch-67 file."
+        )
+    return restore(CHECKPOINT)
+
+
 class Engine:
     def __init__(self):
-        self.model = restore(CHECKPOINT)
+        self.model = verified_model()
         self.detect, _, self.crop, _, self.align = load_retinaface_functions()
         self.transform = build_transform()
 
@@ -140,4 +161,11 @@ def cosine(a, b):
 
 
 if __name__ == "__main__":
-    print(restore(CHECKPOINT).__class__.__name__, DEVICE, "512-D inference passed")
+    try:
+        verified_model()
+    except Invalid as exc:
+        raise SystemExit(str(exc)) from exc
+    print(
+        "Verified ResNet-50 epoch 67 | 5,319 training classes | 512-D inference passed |",
+        DEVICE,
+    )

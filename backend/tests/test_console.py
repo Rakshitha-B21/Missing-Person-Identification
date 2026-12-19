@@ -1,9 +1,12 @@
 """Isolated contract tests. Never install a test checkpoint in the app directory."""
 
-import time, os
+import hashlib
+import time
+import os
 from pathlib import Path
 import numpy as np
-import pytest, torch
+import pytest
+import torch
 from fastapi.testclient import TestClient
 from backend.app import main, media, vision, search, store
 from resnet15.model import ResNet50
@@ -106,6 +109,12 @@ def test_full(client, tmp_path, monkeypatch):
         p = tmp_path / "contract.pth"
         torch.save(ResNet50(pretrained=False).state_dict(), p)
         monkeypatch.setattr(vision, "CHECKPOINT", p)
+        with p.open("rb") as stream:
+            monkeypatch.setattr(
+                vision,
+                "CHECKPOINT_SHA256",
+                hashlib.file_digest(stream, "sha256").hexdigest(),
+            )
     vision.engine.cache_clear()
     c = client
     ids = []
@@ -216,3 +225,11 @@ def test_resume_skips_completed(tmp_path, monkeypatch):
     )
     search.process(job, threading.Event())
     assert calls == [600] and store.get("job", key)["status"] == "completed"
+
+
+def test_reject_substituted_checkpoint(tmp_path, monkeypatch):
+    path = tmp_path / "resnet50_epoch67.pth"
+    path.write_bytes(b"other weights")
+    monkeypatch.setattr(vision, "CHECKPOINT", path)
+    with pytest.raises(vision.Invalid, match="checksum mismatch"):
+        vision.verified_model()

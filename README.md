@@ -4,7 +4,9 @@ Search recorded video from multiple cameras using a single reference photograph.
 
 ## Readiness and model provenance
 
-The repository contains a ResNet-50 implementation and a RetinaFace pipeline. It does **not** contain the private epoch-67 checkpoint. The checked-in training script uses cross-entropy. The separately reported Colab ArcFace run may differ. Verify the Colab architecture, preprocessing and epoch numbering before using its output. No accuracy or operating threshold has been established. The application does not train or download a recognition model.
+The service is configured for the project's **private epoch-67 ResNet-50 checkpoint**. Keep the original file outside version control. Its 326 model state entries match the repository architecture, including a 5,319-class linear head. The application checks the original file's SHA-256 digest before loading it. A different export, even with the same filename, is rejected. Keep the checkpoint read-only for the service account.
+
+The training loss and preprocessing are not recorded in the artifact. The checked-in training script uses cross-entropy, and the project reports a separate ArcFace run. Confirm the loss and transforms against that training notebook before making claims about them. The training validation metric does not establish open-set CCTV recognition accuracy. No operating threshold has been validated.
 
 The console replaces the old single-video web API. Existing research scripts, detector code and [research notes](PROJECT_README.md) remain available. Older local JSON jobs are not migrated. Keep prior data private and apply a separate retention plan to it. Historical results in the repository are never imported into the app.
 
@@ -37,9 +39,9 @@ Install your trusted private file at `checkpoints/resnet50_epoch67.pth`. Keep it
 python -m backend.app.vision
 ```
 
-The check uses restricted PyTorch loading, accepts a raw state dictionary or a model_state_dict/state_dict wrapper and strips a DataParallel module prefix. It checks architecture and epoch when present, removes only training classifier/ArcFace weights and biases, and loads the inference body strictly. Expected layers are torchvision ResNet-50 without its FC layer, a bias-free 2048→512 projection, BatchNorm1d and L2 normalization. Input is aligned RGB at 112×112 with mean and standard deviation 0.5 per channel. A finite unit-length 512-D smoke inference must pass. A successful check cannot establish training provenance. If incompatible, obtain the original Colab model and transforms. Never relax strict loading or substitute another model.
+The check uses restricted PyTorch loading and validates the architecture, epoch, training label count and finite weights. It loads the entire state dictionary strictly before detaching the classifier for inference. Expected layers are torchvision ResNet-50 without its FC layer, a bias-free 2048→512 projection, BatchNorm1d and L2 normalization. Input is aligned RGB at 112×112 with mean and standard deviation 0.5 per channel. A finite unit-length 512-D smoke inference must pass. A successful check cannot establish training provenance. If incompatible, obtain the original Colab model and transforms. Never relax strict loading or substitute another model.
 
-### Run locally
+### Run locally on Linux
 
 The console also starts without recognition weights for camera administration and upload. Search is disabled if the file is missing. Restart after any model change. Do not change weights during an active or resumable job.
 
@@ -52,6 +54,34 @@ python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
 Open [the local console](http://127.0.0.1:8000). Use the generated key. Do not log or share it. For frontend development run `npm run dev --prefix frontend -- --host 127.0.0.1` in another terminal. The Vite proxy forwards /api to the same backend.
+
+### Windows PowerShell
+
+Install Python 3.12, Node.js 22, Git and FFmpeg. The following assumes the original checkpoint is in Downloads. Use a fresh checkout or skip the first command if you already have this branch.
+
+```powershell
+git clone --branch feature/investigator-console https://github.com/Rakshitha-B21/Missing-Person-Identification.git
+Set-Location Missing-Person-Identification
+py -3.12 -m venv .venv
+$python = ".\.venv\Scripts\python.exe"
+& $python -m pip install --upgrade pip
+& $python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+& $python -m pip install -r backend/requirements.txt
+npm.cmd ci --prefix frontend
+npm.cmd run build --prefix frontend
+New-Item -ItemType Directory -Force -Path checkpoints | Out-Null
+Copy-Item "$HOME\Downloads\resnet50_epoch67.pth" -Destination ".\checkpoints\" -ErrorAction Stop
+& $python -m backend.app.vision
+if ($LASTEXITCODE -ne 0) { throw "Checkpoint validation failed" }
+$env:ADMIN_API_KEY = & $python -c "import secrets; print(secrets.token_urlsafe(40))"
+$env:COOKIE_SECURE = "false"
+Write-Output $env:ADMIN_API_KEY
+& $python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Go to [the local console](http://127.0.0.1:8000) and enter the generated access key. Keep the terminal open. The first search needs network access to fetch RetinaFace detector weights unless they are already cached. This is separate from the private recognition checkpoint.
+
+### Investigation workflow
 
 1. Register each camera with an ID, name and location.
 2. Import one or more recordings. Assign the correct camera and local recording start time to each file. The browser converts local time to UTC. Camera clock drift, missing time zones and imprecise start times affect wall-clock estimates.
