@@ -1,502 +1,470 @@
-
-from __future__ import annotations
-
-import json
+import logging, math
+import hashlib
 import os
-import re
 import secrets
 import shutil
-import subprocess
-import sys
-import uuid
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Literal
 
 from fastapi import (
-    BackgroundTasks,
+    APIRouter,
     Depends,
     FastAPI,
-    File,
-    Header,
+    Form,
     HTTPException,
-    Query,
+    Request,
+    Response,
     UploadFile,
 )
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import media, search, vision
+from . import store as st
+
+KEY = os.getenv("ADMIN_API_KEY", "")
+LIMIT = int(os.getenv("MAX_CCTV_VIDEO_BYTES", "214748364800"))
+SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
 
 
-ROOT = Path(__file__).resolve().parents[2]
-
-DATA_ROOT = Path(
-    os.getenv("MISSING_PERSON_DATA", ROOT / "backend" / "data")
-).resolve()
-
-JOBS_ROOT = DATA_ROOT / "jobs"
-RESULTS_ROOT = DATA_ROOT / "results"
-
-SCRIPT = ROOT / "run_missing_person_search.py"
-
-DEFAULT_CHECKPOINTS = [
-    ROOT / "checkpoints" / "latest_resnet50_epoch.pth",
-    ROOT / "resnet15" / "checkpoints" / "resnet50_best_model.pth",
-]
-
-MAX_IMAGE_BYTES = int(
-    os.getenv("MAX_QUERY_IMAGE_BYTES", 20 * 1024 * 1024)
-)
-
-MAX_VIDEO_BYTES = int(
-    os.getenv("MAX_CCTV_VIDEO_BYTES", 200 * 1024 * 1024 * 1024)
-)
-
-CHUNK_BYTES = 1024 * 1024
-ACTIVE_JOBS: set[str] = set()
-
-
-# Create required directories
-for directory in (JOBS_ROOT, RESULTS_ROOT):
-    directory.mkdir(parents=True, exist_ok=True)
-
-
-# Initialize FastAPI
-app = FastAPI(
-    title="Find Person API",
-    version="0.1.0",
-    description="Private, human-reviewed missing-person candidate search API.",
-)
-
-
-# CORS configuration
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:5174",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-# Serve search result files
-app.mount(
-    "/artifacts",
-    StaticFiles(directory=str(RESULTS_ROOT)),
-    name="artifacts",
-)
-
-
-# Admin authentication
-def require_admin(
-    x_admin_key: str | None = Header(default=None),
-) -> None:
-
-    configured_key = os.getenv("ADMIN_API_KEY")
-
-    if not configured_key:
-        raise HTTPException(
-            status_code=503,
-            detail="Admin access is not configured. Set ADMIN_API_KEY before starting the API.",
+@asynccontextmanager
+async def lifespan(app):
+    if len(KEY) < 32:
+        raise RuntimeError(
+            "Set ADMIN_API_KEY to a random secret of at least 32 characters."
         )
-
-    if (
-        not x_admin_key
-        or not secrets.compare_digest(x_admin_key, configured_key)
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid admin credentials.",
-        )
-
-
-# Save job information
-def write_job(
-    job_dir: Path,
-    payload: dict[str, Any],
-) -> None:
-
-    temporary = job_dir / "job.json.tmp"
-
-    temporary.write_text(
-        json.dumps(payload, indent=2),
-        encoding="utf-8",
-    )
-
-    temporary.replace(job_dir / "job.json")
-
-
-# Read job information
-def read_job(job_id: str) -> dict[str, Any]:
-
-    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
-        raise HTTPException(
-            status_code=404,
-            detail="Job not found.",
-        )
-
-    job_file = JOBS_ROOT / job_id / "job.json"
-
-    if not job_file.is_file():
-        raise HTTPException(
-            status_code=404,
-            detail="Job not found.",
-        )
-
-    return json.loads(
-        job_file.read_text(encoding="utf-8")
-    )
-
-
-# Save uploaded files
-async def save_upload(
-    upload: UploadFile,
-    destination: Path,
-    allowed: set[str],
-    limit: int,
-) -> int:
-
-    suffix = Path(upload.filename or "").suffix.lower()
-
-    if suffix not in allowed:
-        raise HTTPException(
-            status_code=415,
-            detail=f"Unsupported file type: {suffix or 'unknown'}",
-        )
-
-    total = 0
-
+    st.init()
+    stop = threading.Event()
+    thread = threading.Thread(target=search.worker, args=(stop,), daemon=True)
+    thread.start()
     try:
-        with destination.open("wb") as output:
-
-            while chunk := await upload.read(CHUNK_BYTES):
-
-                total += len(chunk)
-
-                if total > limit:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Uploaded file exceeds the configured size limit.",
-                    )
-
-                output.write(chunk)
-
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
-
+        yield
     finally:
-        await upload.close()
-
-    if total == 0:
-        destination.unlink(missing_ok=True)
-
-        raise HTTPException(
-            status_code=400,
-            detail="Uploaded file is empty.",
-        )
-
-    return total
+        stop.set()
+        thread.join()
 
 
-# Locate trained ResNet50 checkpoint
-def choose_checkpoint() -> Path:
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
-    configured = os.getenv("MISSING_PERSON_CHECKPOINT")
 
-    candidates = (
-        [Path(configured).expanduser()]
-        if configured
-        else []
-    ) + DEFAULT_CHECKPOINTS
-
-    for candidate in candidates:
-
-        if candidate.is_file():
-            return candidate.resolve()
-
-    raise FileNotFoundError(
-        "ResNet50 checkpoint not found. Set MISSING_PERSON_CHECKPOINT to your trained .pth file."
+@app.middleware("http")
+async def protect(request, call_next):
+    if request.method not in ("GET", "HEAD") and request.headers.get("x-trace") != "1":
+        return JSONResponse({"detail": "Missing request header."}, 403)
+    if request.url.path.startswith("/api/") and request.url.path not in (
+        "/api/login",
+        "/api/health",
+    ):
+        # Authorize before Starlette spools any multipart data.
+        try:
+            auth(request)
+        except HTTPException as e:
+            return JSONResponse({"detail": e.detail}, e.status_code)
+    if request.method == "POST":
+        cap = {
+            "/api/videos": LIMIT,
+            "/api/jobs": 20 * 1024**2,
+            "/api/analyze": 40 * 1024**2,
+        }.get(request.url.path, 8192)
+        if int(request.headers.get("content-length", "0")) > cap + 65536:
+            return JSONResponse({"detail": "Upload exceeds configured limit."}, 413)
+    response = await call_next(request)
+    response.headers.update(
+        {
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+            "Referrer-Policy": "no-referrer",
+        }
     )
+    return response
 
 
-# Process long CCTV recordings in resumable segments
-def video_duration(path: Path) -> float:
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-        capture_output=True, text=True, check=True,
-    )
-    return float(probe.stdout.strip())
+@app.exception_handler(KeyError)
+def missing(req, err):
+    return JSONResponse({"detail": "Record not found."}, 404)
 
 
-def timestamp_seconds(value: str) -> float | None:
-    try:
-        parts = [float(x) for x in value.split(":")]
-        total = 0.0
-        for part in parts:
-            total = total * 60 + part
-        return total
-    except (TypeError, ValueError):
-        return None
+@app.exception_handler(vision.Invalid)
+def invalid(req, err):
+    return JSONResponse({"detail": str(err)}, 422)
 
 
-def format_timestamp(value: float) -> str:
-    hours = int(value // 3600)
-    minutes = int((value % 3600) // 60)
-    seconds = value % 60
-    return f"{hours:02d}:{minutes:02d}:{seconds:06.3f}"
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
-def run_video_job(job_id: str, resume: bool = False) -> None:
-    ACTIVE_JOBS.add(job_id)
-    job_dir = JOBS_ROOT / job_id
-    result_dir = RESULTS_ROOT / job_id
-    job = read_job(job_id)
-    query_path = Path(job["query_path"])
-    video_path = Path(job["video_path"])
-    chunk_seconds = int(job.get("chunk_seconds", 600))
-    job.update(status="processing", error=None,
-               started_at=datetime.now(timezone.utc).isoformat())
-    write_job(job_dir, job)
-
-    try:
-        if not query_path.is_file() or not video_path.is_file():
-            raise FileNotFoundError("Original query image or CCTV video is missing.")
-        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-            raise RuntimeError("FFmpeg and FFprobe are required for large-video processing. Install FFmpeg and add it to PATH.")
-        checkpoint = choose_checkpoint()
-        duration = video_duration(video_path)
-        total_chunks = max(1, int((duration + chunk_seconds - 1) // chunk_seconds))
-        chunks = job.get("chunks") or [
-            {"index": i, "start_seconds": i * chunk_seconds,
-             "duration_seconds": min(chunk_seconds, duration - i * chunk_seconds),
-             "status": "pending", "candidates": []}
-            for i in range(total_chunks)
-        ]
-        job.update(duration_seconds=duration, total_chunks=total_chunks,
-                   chunks=chunks, completed_chunks=sum(x["status"] == "completed" for x in chunks))
-        write_job(job_dir, job)
-        all_logs = []
-        for item in chunks:
-            if item["status"] == "completed":
-                continue
-            index = item["index"]
-            start = item["start_seconds"]
-            segment_duration = item["duration_seconds"]
-            chunk_dir = job_dir / "segments"
-            chunk_dir.mkdir(exist_ok=True)
-            segment_path = chunk_dir / f"segment_{index:05d}.mp4"
-            chunk_results = result_dir / f"segment_{index:05d}"
-            chunk_results.mkdir(parents=True, exist_ok=True)
-            item["status"] = "processing"
-            job.update(current_chunk=index + 1, current_chunk_start=format_timestamp(start))
-            write_job(job_dir, job)
-            if not segment_path.is_file():
-                subprocess.run(
-                    ["ffmpeg", "-y", "-ss", str(start), "-i", str(video_path),
-                     "-t", str(segment_duration), "-map", "0:v:0", "-map", "0:a?",
-                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-                     "-c:a", "aac", "-movflags", "+faststart", str(segment_path)],
-                    capture_output=True, text=True, check=True,
-                )
-            command = [
-                sys.executable, str(SCRIPT), "--query-image", str(query_path),
-                "--video", str(segment_path), "--checkpoint", str(checkpoint),
-                "--top-k", str(job["top_k"]), "--frame-interval",
-                str(job["frame_interval"]), "--results-dir", str(chunk_results),
-            ]
-            completed = subprocess.run(command, cwd=ROOT, capture_output=True,
-                                       text=True, encoding="utf-8", errors="replace")
-            output = (completed.stdout or "") + "\n" + (completed.stderr or "")
-            all_logs.append(f"SEGMENT {index + 1}/{total_chunks}\n{output[-5000:]}")
-            if completed.returncode != 0:
-                item["status"] = "failed"
-                item["error"] = output[-4000:]
-                job["output_summary"] = "\n".join(all_logs)[-16000:]
-                write_job(job_dir, job)
-                raise RuntimeError(f"Segment {index + 1} failed: {output[-1500:]}")
-            candidates = []
-            pattern = re.compile(
-                r"^(\d+)\. frame=(\d+) timestamp=([^ ]+) similarity=([0-9.]+) crop=(.+)$",
-                re.MULTILINE,
-            )
-            for match in pattern.finditer(output):
-                relative = timestamp_seconds(match.group(3))
-                crop_path = Path(match.group(5).strip())
-                try:
-                    crop_url = "/artifacts/" + crop_path.resolve().relative_to(RESULTS_ROOT).as_posix()
-                except ValueError:
-                    crop_url = None
-                candidates.append({
-                    "rank": int(match.group(1)), "frame": int(match.group(2)),
-                    "timestamp": format_timestamp(start + relative) if relative is not None else match.group(3),
-                    "similarity": float(match.group(4)), "crop_url": crop_url,
-                    "segment": index + 1,
-                })
-            item.update(status="completed", candidates=candidates, error=None)
-            job["completed_chunks"] = sum(x["status"] == "completed" for x in chunks)
-            job["chunks"] = chunks
-            job["candidates"] = sorted(
-                [candidate for part in chunks for candidate in part.get("candidates", [])],
-                key=lambda candidate: candidate["similarity"], reverse=True,
-            )[:int(job["top_k"])]
-            job["output_summary"] = "\n".join(all_logs)[-16000:]
-            write_job(job_dir, job)
-
-        annotated = []
-        for folder in sorted(result_dir.glob("segment_*")):
-            file = folder / "annotated_video.mp4"
-            if file.is_file():
-                annotated.append("/artifacts/" + file.resolve().relative_to(RESULTS_ROOT).as_posix())
-        job.update(status="completed", completed_at=datetime.now(timezone.utc).isoformat(),
-                   candidates=sorted([candidate for part in chunks for candidate in part.get("candidates", [])],
-                                     key=lambda candidate: candidate["similarity"], reverse=True)[:int(job["top_k"])],
-                   annotated_video_url=annotated[0] if annotated else None,
-                   annotated_video_urls=annotated, output_summary="\n".join(all_logs)[-16000:],
-                   results_available=result_dir.is_dir())
-    except Exception as exc:
-        job.update(status="failed", error=str(exc))
-    write_job(job_dir, job)
-    ACTIVE_JOBS.discard(job_id)
+def auth(request: Request):
+    token = digest(request.cookies.get("trace", ""))
+    with st.db() as c:
+        if not c.execute(
+            "select 1 from sessions where token=? and expires>?", (token, time.time())
+        ).fetchone():
+            raise HTTPException(401, "Sign in again.")
+    return token
 
 
-# Health check
+api = APIRouter(prefix="/api", dependencies=[Depends(auth)])
+
+
 @app.get("/api/health")
-def health() -> dict[str, str]:
-
-    return {
-        "status": "ok",
-        "service": "find-person-api",
-    }
+def health():
+    return {"status": "online"}
 
 
-# Admin login verification
-@app.post(
-    "/api/auth/verify",
-    dependencies=[Depends(require_admin)],
-)
-def verify_admin() -> dict[str, str]:
-
-    return {
-        "status": "authenticated",
-    }
+class Login(BaseModel):
+    key: str = Field(max_length=512)
 
 
-# Start a video search
-@app.post(
-    "/api/search/video",
-    dependencies=[Depends(require_admin)],
-)
-async def create_video_search(
-    background_tasks: BackgroundTasks,
-    query_image: UploadFile = File(...),
-    video: UploadFile = File(...),
-    top_k: int = Query(default=5, ge=5, le=10),
-    frame_interval: int = Query(default=30, ge=1, le=300),
-    chunk_minutes: int = Query(default=10, ge=1, le=60),
-) -> dict[str, str]:
-
-    if not SCRIPT.is_file():
-        raise HTTPException(
-            status_code=500,
-            detail="Search engine script is missing from the repository.",
+@app.post("/api/login")
+def login(data: Login, request: Request, response: Response):
+    client = digest(request.client.host)[:16]
+    with st.lock, st.db() as c:
+        if (
+            c.execute(
+                "select count(*) from events where action='denied' and ts>? and subject=?",
+                (time.time() - 300, client),
+            ).fetchone()[0]
+            >= 6
+        ):
+            raise HTTPException(429, "Try again in five minutes.")
+        if not secrets.compare_digest(data.key.encode(), KEY.encode()):
+            st.audit("denied", client)
+            raise HTTPException(401, "Invalid access key.")
+        value = secrets.token_urlsafe(40)
+        c.execute(
+            "insert into sessions values(?,?)", (digest(value), time.time() + 28800)
         )
+    response.set_cookie(
+        "trace",
+        value,
+        max_age=28800,
+        secure=SECURE,
+        httponly=True,
+        samesite="strict",
+        path="/api",
+    )
+    st.audit("login")
+    return {"ok": True}
 
-    job_id = uuid.uuid4().hex
 
-    job_dir = JOBS_ROOT / job_id
-    job_dir.mkdir(parents=True, exist_ok=False)
+@api.post("/logout")
+def logout(response: Response, token=Depends(auth)):
+    with st.db() as c:
+        c.execute("delete from sessions where token=?", (token,))
+    response.delete_cookie("trace", path="/api")
+    st.audit("logout")
+    return {"ok": True}
 
-    query_path = job_dir / (
-        "query"
-        + Path(query_image.filename or "query.jpg").suffix.lower()
+
+@api.get("/overview")
+def overview():
+    with st.db() as c:
+        events = c.execute("select * from events order by ts desc limit 50").fetchall()
+    jobs = [
+        {
+            k: j[k]
+            for k in (
+                "id",
+                "name",
+                "created",
+                "expires",
+                "status",
+                "error",
+                "fpm",
+                "threshold",
+            )
+        }
+        | {
+            "count": len(j["results"]),
+            "videos": j["videos"],
+            "total": len(j["chunks"]),
+            "done": sum(x["status"] == "done" for x in j["chunks"]),
+        }
+        for j in st.all_docs("job")
+    ]
+    return dict(
+        cameras=st.all_docs("camera"),
+        videos=st.all_docs("video"),
+        jobs=sorted(jobs, key=lambda j: -j["created"]),
+        events=events,
+        device=vision.DEVICE,
+        checkpoint=vision.CHECKPOINT.is_file(),
+        days=st.DAYS,
     )
 
-    video_path = job_dir / (
-        "recording"
-        + Path(video.filename or "recording.mp4").suffix.lower()
-    )
 
+class Camera(BaseModel):
+    id: str = Field(pattern="^[A-Za-z0-9_-]{1,32}$")
+    name: str = Field(min_length=1, max_length=80)
+    location: str = Field(min_length=1, max_length=150)
+
+
+@api.post("/cameras")
+def camera(data: Camera):
+    with st.lock:
+        if any(c["id"] == data.id for c in st.all_docs("camera")):
+            raise HTTPException(409, "Camera ID already registered.")
+        st.put("camera", data.model_dump())
+        st.audit("registered", data.id)
+    return data
+
+
+def store_file(upload, path, limit):
+    with path.open("xb") as out:
+        while block := upload.file.read(1024 * 1024):
+            if out.tell() + len(block) > limit:
+                raise HTTPException(413, "Upload exceeds configured limit.")
+            out.write(block)
+
+
+@api.post("/videos")
+def upload(camera: str = Form(), start: datetime = Form(), file: UploadFile = Form()):
+    if not start.tzinfo:
+        raise vision.Invalid("Include the recording time zone.")
+    cam = st.get("camera", camera)
+    key = st.uid()
+    folder = st.DATA / key
+    folder.mkdir(mode=0o700)
     try:
-
-        image_size = await save_upload(
-            query_image,
-            query_path,
-            {".jpg", ".jpeg", ".png"},
-            MAX_IMAGE_BYTES,
+        store_file(file, folder / "source", LIMIT)
+        duration, origin = media.probe(folder / "source")
+        with media.open_video(folder / "source") as container:
+            mime = {"avi": "video/x-msvideo", "matroska": "video/x-matroska"}.get(
+                container.format.name.split(",")[0], "video/mp4"
+            )
+        item = dict(
+            mime=mime,
+            id=key,
+            camera=camera,
+            location=cam["location"],
+            name=(file.filename or "Recording")[:200],
+            duration=duration,
+            origin=origin,
+            start=start.timestamp(),
+            expires=time.time() + 86400 * st.DAYS,
         )
+        with st.lock:
+            st.get("camera", camera)
+            st.put("video", item)
+    except Exception as e:
+        logging.exception("Upload failure")
+        shutil.rmtree(folder, ignore_errors=True)
+        if isinstance(e, (HTTPException, vision.Invalid, KeyError)):
+            raise
+        raise vision.Invalid(
+            "Could not read recording. Check storage or provide a valid MP4, AVI or MKV."
+        ) from e
+    st.audit("uploaded", key)
+    return item
 
-        video_size = await save_upload(
-            video,
-            video_path,
-            {".mp4", ".avi", ".mov", ".mkv", ".m4v"},
-            MAX_VIDEO_BYTES,
+
+@api.post("/jobs")
+def create(
+    reference: UploadFile = Form(),
+    videos: list[str] = Form(),
+    name: str = Form(min_length=1, max_length=80),
+    fpm: int = Form(ge=1, le=600),
+    threshold: float = Form(ge=-1, le=1),
+):
+    if not vision.CHECKPOINT.is_file():
+        raise HTTPException(
+            503, "Missing checkpoints/resnet50_epoch67.pth. Search disabled."
         )
+    ids = list(dict.fromkeys(videos))
+    if not 1 <= len(ids) <= 64:
+        raise vision.Invalid("Select 1 to 64 recordings.")
+    key = st.uid()
+    folder = st.DATA / key
+    folder.mkdir(mode=0o700)
+    try:
+        store_file(reference, folder / "upload", 20 * 1024**2)
+        media.save(folder / "reference.jpg", media.photo(folder / "upload"))
+        (folder / "upload").unlink()
+        with st.lock:
+            items = [st.get("video", i) for i in ids]
+            chunks = [
+                dict(
+                    video=v["id"],
+                    start=t,
+                    end=min(t + 600, v["duration"]),
+                    position=t,
+                    status="queued",
+                )
+                for v in items
+                for t in range(0, math.ceil(v["duration"]), 600)
+            ]
+            job = dict(
+                id=key,
+                name=name,
+                created=time.time(),
+                expires=min(v["expires"] for v in items),
+                status="queued",
+                videos=ids,
+                chunks=chunks,
+                results=[],
+                error="",
+                threshold=threshold,
+                fpm=fpm,
+            )
+            st.put("job", job)
+    except Exception as e:
+        logging.exception("Upload failure")
+        shutil.rmtree(folder, ignore_errors=True)
+        if isinstance(e, (HTTPException, vision.Invalid, KeyError)):
+            raise
+        raise vision.Invalid(
+            "Could not save reference. Use a valid JPG, PNG or WebP."
+        ) from e
+    st.audit("requested", key)
+    return {"id": key}
 
-        payload = {
-            "job_id": job_id,
-            "status": "queued",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "top_k": top_k,
-            "frame_interval": frame_interval,
-            "query_image_bytes": image_size,
-            "video_bytes": video_size,
-            "query_path": str(query_path),
-            "video_path": str(video_path),
-            "chunk_seconds": chunk_minutes * 60,
-            "candidates": [],
-            "note": (
-                "Similarity ranks candidates for human review; "
-                "it does not confirm identity."
-            ),
+
+@api.get("/jobs/{key}")
+def job(key: str):
+    data = st.get("job", key)
+    if data["status"] != "completed":
+        data["results"] = []
+    return data
+
+
+@api.post("/jobs/{key}/resume")
+def resume(key: str):
+    with st.lock:
+        j = st.get("job", key)
+        if j["status"] != "failed":
+            raise HTTPException(409, "Only failed jobs may resume.")
+        j.update(status="queued", error="")
+        st.put("job", j)
+        st.audit("resumed", key)
+    return {"id": key}
+
+
+class Decision(BaseModel):
+    status: Literal["Approved lead", "Rejected", "Needs Review"]
+
+
+@api.post("/jobs/{key}/review/{candidate}")
+def review(key: str, candidate: str, data: Decision):
+    with st.lock:
+        j = st.get("job", key)
+        if j["status"] != "completed":
+            raise HTTPException(409, "Search unfinished.")
+        hit = next((r for r in j["results"] if r["id"] == candidate), None)
+        if not hit:
+            raise KeyError(candidate)
+        hit["status"] = data.status
+        st.put("job", j)
+        st.audit(data.status, key + "/" + candidate)
+    return hit
+
+
+@api.post("/jobs/{key}/export/{vid}")
+def export(key: str, vid: str):
+    with st.lock:
+        j = st.get("job", key)
+        if j["status"] != "completed" or vid not in j["videos"]:
+            raise HTTPException(409, "Choose a completed search and its recording.")
+        exports = j.setdefault("exports", {})
+        if exports.get(vid) not in (None, "failed"):
+            raise HTTPException(409, "Export already requested.")
+        exports[vid] = "queued"
+        st.put("job", j)
+        st.audit("export requested", vid)
+    return {"ok": True}
+
+
+@api.delete("/{kind}/{key}")
+def delete(kind: Literal["camera", "video", "job"], key: str):
+    with st.lock:
+        if kind == "camera" and any(v["camera"] == key for v in st.all_docs("video")):
+            raise HTTPException(409, "Remove linked recordings first.")
+        if kind == "video" and any(key in j["videos"] for j in st.all_docs("job")):
+            raise HTTPException(409, "Remove linked searches first.")
+        if kind == "job" and st.get(kind, key)["status"] in ("queued", "running"):
+            raise HTTPException(409, "Search in progress.")
+        if kind == "job" and any(
+            v in ("queued", "running")
+            for v in st.get(kind, key).get("exports", {}).values()
+        ):
+            raise HTTPException(409, "Export in progress.")
+        st.remove(kind, key)
+    return {"ok": True}
+
+
+@api.get("/media/{key}/{name}")
+def evidence(key: str, name: str):
+    video = name == "source"
+    item = st.get("video" if video else "job", key)
+    if time.time() >= item["expires"]:
+        raise HTTPException(410, "Retention expired.")
+    allowed = {"source"} if video else {"reference.jpg"}
+    if not video and item["status"] == "completed":
+        allowed.add("review.mp4")
+        allowed.update(
+            v + ".mp4"
+            for v, status in item.get("exports", {}).items()
+            if status == "ready"
+        )
+        allowed.update(
+            r["id"] + suffix
+            for r in item["results"]
+            for suffix in ("-crop.jpg", "-frame.jpg")
+        )
+    path = st.DATA / key / name
+    if name not in allowed or not path.is_file():
+        raise KeyError(name)
+    st.audit("opened", key + "/" + name)
+    return FileResponse(
+        path, media_type=item.get("mime", "video/mp4") if video else None
+    )
+
+
+@api.post("/analyze")
+def analyze(
+    reference: UploadFile = Form(), candidate: UploadFile | None = Form(default=None)
+):
+    """Run the same detection, extraction and optional comparison without storing vectors."""
+    if not vision.CHECKPOINT.is_file():
+        raise HTTPException(503, "Missing checkpoints/resnet50_epoch67.pth.")
+
+    def read(file):
+        if file.size is None or file.size > 20 * 1024**2:
+            raise HTTPException(413, "Image exceeds 20 MB.")
+        try:
+            return media.photo(file.file)
+        except Exception as e:
+            raise vision.Invalid("Invalid reference or candidate image.") from e
+
+    st.audit("image analysis")
+    with vision.inference_lock:
+        model = vision.engine()
+        faces = list(model.faces(read(reference)))
+        result = {
+            "faces": [
+                {"box": box, "low_quality": weak, "dimensions": len(vec)}
+                for box, _, weak, vec in faces
+            ]
         }
-
-        write_job(job_dir, payload)
-
-        background_tasks.add_task(run_video_job, job_id)
-
-        return {
-            "job_id": job_id,
-            "status": "queued",
-        }
-
-    except Exception:
-
-        for item in job_dir.iterdir():
-
-            if item.is_file():
-                item.unlink(missing_ok=True)
-
-        raise
+        if candidate:
+            if len(faces) != 1:
+                raise vision.Invalid("Comparison requires one reference face.")
+            result["comparisons"] = [
+                {
+                    "box": box,
+                    "low_quality": weak,
+                    "cosine": vision.cosine(faces[0][-1], vec),
+                }
+                for box, _, weak, vec in model.faces(read(candidate))
+            ]
+        return result
 
 
-# Resume failed or interrupted search from unfinished segments
-@app.post(
-    "/api/jobs/{job_id}/resume",
-    dependencies=[Depends(require_admin)],
-)
-def resume_job(job_id: str, background_tasks: BackgroundTasks) -> dict[str, str]:
-    job = read_job(job_id)
-    if job.get("status") == "processing" and job_id in ACTIVE_JOBS:
-        raise HTTPException(status_code=409, detail="This job is already processing.")
-    if job.get("status") == "completed":
-        raise HTTPException(status_code=409, detail="This job is already completed.")
-    job["status"] = "queued"
-    write_job(JOBS_ROOT / job_id, job)
-    background_tasks.add_task(run_video_job, job_id, True)
-    return {"job_id": job_id, "status": "queued"}
-
-
-# Get search job status
-@app.get(
-    "/api/jobs/{job_id}",
-    dependencies=[Depends(require_admin)],
-)
-def get_job(job_id: str) -> dict[str, Any]:
-
-    return read_job(job_id)
+app.include_router(api)
+dist = vision.ROOT / "frontend/dist"
+if dist.exists():
+    app.mount("/", StaticFiles(directory=dist, html=True))

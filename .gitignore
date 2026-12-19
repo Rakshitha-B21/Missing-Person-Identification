@@ -53,3 +53,7 @@ results_test2/
 final_cctv_results/
 resnet15/official_results/
 RetinaFace/output/
+frontend/dist/
+*.tsbuildinfo
+.pytest_cache/
+.ruff_cache/
