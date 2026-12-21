@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import json
 import os
 import re
@@ -45,8 +46,7 @@ RESULTS_ROOT = DATA_ROOT / "results"
 SCRIPT = ROOT / "run_missing_person_search.py"
 
 DEFAULT_CHECKPOINTS = [
-    ROOT / "checkpoints" / "latest_resnet50_epoch.pth",
-    ROOT / "resnet15" / "checkpoints" / "resnet50_best_model.pth",
+    ROOT / "checkpoints" / "resnet50_epoch67.pth",
 ]
 
 MAX_IMAGE_BYTES = int(
@@ -273,7 +273,7 @@ def choose_checkpoint() -> Path:
         [Path(configured).expanduser()]
         if configured
         else []
-    ) + DEFAULT_CHECKPOINTS
+    ) or DEFAULT_CHECKPOINTS
 
     for candidate in candidates:
 
@@ -313,6 +313,24 @@ def format_timestamp(value: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:06.3f}"
 
 
+def review_outcome(chunks):
+    if not chunks or any(part["status"] != "completed" for part in chunks):
+        return "incomplete"
+    if any(part["candidates"] for part in chunks):
+        return "review"
+    return "not_found" if any(part["usable"] for part in chunks) else "no_faces"
+
+
+def minimum_similarity():
+    try:
+        value = float(os.environ["MINIMUM_SIMILARITY"])
+        if 0 < value <= 1:
+            return value
+    except (KeyError, ValueError):
+        pass
+    raise HTTPException(503, "Set MINIMUM_SIMILARITY using validation results for this checkpoint before searching.")
+
+
 def run_video_job(job_id: str, resume: bool = False) -> None:
     ACTIVE_JOBS.add(job_id)
     job_dir = JOBS_ROOT / job_id
@@ -332,7 +350,7 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             raise RuntimeError("FFmpeg and FFprobe are required for large-video processing. Install FFmpeg and add it to PATH.")
         checkpoint = choose_checkpoint()
         duration = video_duration(video_path)
-        total_chunks = max(1, int((duration + chunk_seconds - 1) // chunk_seconds))
+        total_chunks = max(1, math.ceil(duration / chunk_seconds))
         chunks = job.get("chunks") or [
             {"index": i, "start_seconds": i * chunk_seconds,
              "duration_seconds": min(chunk_seconds, duration - i * chunk_seconds),
@@ -352,8 +370,7 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
             chunk_dir = job_dir / "segments"
             chunk_dir.mkdir(exist_ok=True)
             segment_path = chunk_dir / f"segment_{index:05d}.mp4"
-            chunk_results = result_dir / f"segment_{index:05d}"
-            chunk_results.mkdir(parents=True, exist_ok=True)
+            chunk_results = result_dir / f"segment_{index:05d}_{uuid.uuid4().hex}"
             item["status"] = "processing"
             job.update(current_chunk=index + 1, current_chunk_start=format_timestamp(start))
             write_job(job_dir, job)
@@ -367,6 +384,7 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                 )
             command = [
                 sys.executable, str(SCRIPT), "--query-image", str(query_path),
+                "--input-mode", "detect", "--minimum-similarity", str(job["minimum_similarity"]),
                 "--video", str(segment_path), "--checkpoint", str(checkpoint),
                 "--top-k", str(job["top_k"]), "--frame-interval",
                 str(job["frame_interval"]), "--results-dir", str(chunk_results),
@@ -382,23 +400,18 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                 write_job(job_dir, job)
                 raise RuntimeError(f"Segment {index + 1} failed: {output[-1500:]}")
             candidates = []
-            pattern = re.compile(
-                r"^(\d+)\. frame=(\d+) timestamp=([^ ]+) similarity=([0-9.]+) crop=(.+)$",
-                re.MULTILINE,
-            )
-            for match in pattern.finditer(output):
-                relative = timestamp_seconds(match.group(3))
-                crop_path = Path(match.group(5).strip())
-                try:
-                    crop_url = "/artifacts/" + crop_path.resolve().relative_to(RESULTS_ROOT).as_posix()
-                except ValueError:
-                    crop_url = None
-                candidates.append({
-                    "rank": int(match.group(1)), "frame": int(match.group(2)),
-                    "timestamp": format_timestamp(start + relative) if relative is not None else match.group(3),
-                    "similarity": float(match.group(4)), "crop_url": crop_url,
-                    "segment": index + 1,
-                })
+            report = json.loads((chunk_results / "review.json").read_text(encoding="utf-8"))
+            if report["sampled"] < 1:
+                raise ValueError("No frames sampled")
+            item.update(usable=report["usable"], sampled=report["sampled"])
+            for row in report["records"]:
+                relative = timestamp_seconds(row["timestamp"])
+                if relative is None or not job["minimum_similarity"] <= row["similarity"] <= 1.000001:
+                    raise ValueError("Invalid review record")
+                prefix = f"/artifacts/{job_id}/{chunk_results.name}/"
+                candidates.append(dict(frame=row["frame"], segment=index + 1,
+                    timestamp=format_timestamp(start + relative), similarity=row["similarity"],
+                    crop_url=prefix + row["crop"], frame_url=prefix + row["original"]))
             item.update(status="completed", candidates=candidates, error=None)
             job["completed_chunks"] = sum(x["status"] == "completed" for x in chunks)
             job["chunks"] = chunks
@@ -420,6 +433,9 @@ def run_video_job(job_id: str, resume: bool = False) -> None:
                    annotated_video_url=annotated[0] if annotated else None,
                    annotated_video_urls=annotated, output_summary="\n".join(all_logs)[-16000:],
                    results_available=result_dir.is_dir())
+        job["outcome"] = review_outcome(chunks)
+        for rank, candidate in enumerate(job["candidates"], 1):
+            candidate["rank"] = rank
     except Exception as exc:
         job.update(status="failed", error=str(exc))
     write_job(job_dir, job)
@@ -488,6 +504,7 @@ async def create_video_search(
             detail="Search engine script is missing from the repository.",
         )
 
+    threshold = minimum_similarity()
     job_id = uuid.uuid4().hex
 
     job_dir = JOBS_ROOT / job_id
@@ -523,6 +540,7 @@ async def create_video_search(
             "job_id": job_id,
             "status": "queued",
             "created_at": datetime.now(timezone.utc).isoformat(),
+            "minimum_similarity": threshold,
             "top_k": top_k,
             "frame_interval": frame_interval,
             "query_image_bytes": image_size,
@@ -563,6 +581,8 @@ async def create_video_search(
 )
 def resume_job(job_id: str, background_tasks: BackgroundTasks) -> dict[str, str]:
     job = read_job(job_id)
+    if "minimum_similarity" not in job:
+        raise HTTPException(409, "Start a new search for this older job.")
     if job.get("status") == "processing" and job_id in ACTIVE_JOBS:
         raise HTTPException(status_code=409, detail="This job is already processing.")
     if job.get("status") == "completed":
@@ -583,7 +603,7 @@ def get_job(job_id: str, response: Response) -> dict[str, Any]:
     # Do not expose file paths or unfiltered process stdout/stderr to clients.
     record = read_job(job_id)
     allowed = {
-        "job_id", "status", "created_at", "started_at", "completed_at",
+        "outcome", "minimum_similarity", "job_id", "status", "created_at", "started_at", "completed_at",
         "top_k", "frame_interval", "chunk_seconds", "query_image_bytes",
         "video_bytes", "duration_seconds", "total_chunks", "completed_chunks",
         "current_chunk", "current_chunk_start", "note", "candidates",

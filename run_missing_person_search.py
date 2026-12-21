@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import heapq
 import importlib
 import math
@@ -95,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="New directory for video crops and annotated video.",
     )
+    parser.add_argument("--minimum-similarity", type=confidence_threshold)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--top-k", type=positive_int, default=10)
     parser.add_argument(
@@ -555,6 +557,8 @@ def build_video_query_embeddings(
             "Try a different image or use --input-mode cropped."
         )
 
+    if len(detections) != 1:
+        raise ValueError("Provide exactly one reference face.")
     query_tensors = []
     query_face_numbers = []
     for face_number, detection in enumerate(detections, start=1):
@@ -642,8 +646,11 @@ def run_video_search(
     frame_number = 0
     sampled_frames = 0
     faces_detected = 0
+    records = []
+    usable = 0
     match_counter = 0
     fps = float(capture.get(cv2.CAP_PROP_FPS))
+    expected = capture.get(cv2.CAP_PROP_FRAME_COUNT)
     frame_width = 0
     frame_height = 0
 
@@ -718,6 +725,11 @@ def run_video_search(
                         face_records
                     ):
                         score = float(best_scores[face_index].item())
+                        if not math.isfinite(score):
+                            raise ValueError("Invalid similarity")
+                        usable += 1
+                        if args.minimum_similarity is not None and score < args.minimum_similarity:
+                            continue
                         query_face_number = query_face_numbers[
                             int(best_query_indices[face_index].item())
                         ]
@@ -770,6 +782,8 @@ def run_video_search(
     if frame_number == 0:
         raise ValueError(f"No readable frames found in video: {video_path}")
 
+    if expected > 0 and frame_number < int(expected):
+        raise ValueError("Incomplete video decode")
     for rank, match in enumerate(
         sorted(top_matches, key=lambda item: (item[0], item[1]), reverse=True),
         start=1,
@@ -782,6 +796,11 @@ def run_video_search(
         )
         if not cv2.imwrite(str(crop_path), crop):
             raise OSError(f"Could not save matching face crop: {crop_path}")
+        original = results_dir / f"original_{rank}.jpg"
+        if not cv2.imwrite(str(original), full_frame):
+            raise OSError("Unable to save original frame")
+        records.append(dict(frame=matched_frame, timestamp=timestamp, similarity=score,
+                            crop=crop_path.relative_to(results_dir).as_posix(), original=original.name))
         x1, y1, x2, y2 = bounding_box
         cv2.rectangle(full_frame, (x1, y1), (x2 - 1, y2 - 1), (0, 255, 0), 3)
         cv2.putText(
@@ -805,6 +824,8 @@ def run_video_search(
             f"similarity={score:.6f} crop={crop_path}"
         )
 
+    (results_dir / "review.json").write_text(json.dumps(dict(
+        usable=usable, sampled=sampled_frames, records=records)), encoding="utf-8")
     print(f"Video frames read: {frame_number}")
     print(f"Frames sampled: {sampled_frames} (every {args.frame_interval} frame(s))")
     print(f"Faces detected in sampled frames: {faces_detected}")
