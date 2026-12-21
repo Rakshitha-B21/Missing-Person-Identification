@@ -412,3 +412,10 @@ It exercises login, local playback, seeking, frame capture, image and report
 downloads, manual completion with zero bookmarks, tab navigation, and logout
 without uploading a recording. An optional `CHROMIUM_PATH` environment
 variable points to an existing Chromium executable.
+
+The experimental-search page first checks its authenticated configuration
+status before showing file upload controls. A missing setting or unreachable
+backend blocks uploads and offers direct access to Manual review. A present
+setting is only a configuration check; it does not establish model accuracy
+or validate biometric identification. The manual review mode never depends
+on this setting.

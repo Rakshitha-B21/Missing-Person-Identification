@@ -328,7 +328,7 @@ def minimum_similarity():
             return value
     except (KeyError, ValueError):
         pass
-    raise HTTPException(503, "Set MINIMUM_SIMILARITY using validation results for this checkpoint before searching.")
+    raise HTTPException(503, "Experimental search is unavailable without a valid similarity configuration. Manual review is available.")
 
 
 def run_video_job(job_id: str, resume: bool = False) -> None:
@@ -482,6 +482,23 @@ def logout_admin(response: Response) -> dict[str, str]:
     response.delete_cookie(EVIDENCE_COOKIE, path="/artifacts", httponly=True, samesite="strict")
     response.headers["Cache-Control"] = "no-store"
     return {"status": "signed_out"}
+
+
+@app.get("/api/search/availability", dependencies=[Depends(require_admin)])
+def search_availability(response: Response) -> dict[str, Any]:
+    """Check configuration without receiving media or running a model."""
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        minimum_similarity()
+    except HTTPException:
+        return {
+            "configured": False,
+            "message": "No validated similarity configuration is set. Open Manual review to inspect a recording without uploading it.",
+        }
+    return {
+        "configured": True,
+        "message": "A similarity setting is present. Its validity for identification has not been established by this check.",
+    }
 
 
 # Start a video search

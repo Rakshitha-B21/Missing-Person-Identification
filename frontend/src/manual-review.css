@@ -36,3 +36,10 @@
 @media(max-width:1050px){.manual-layout{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:650px){.manual-player-panel,.manual-guidance,.manual-bookmarks{padding:16px}.manual-panel-header,.manual-completion{flex-wrap:wrap}.manual-controls .primary{margin-left:0}.manual-bookmark-grid{grid-template-columns:1fr}}
 @media(max-width:650px){.sidebar .side-bottom{display:block;margin-top:8px}.sidebar .secure{display:none}.sidebar .logout{width:auto}}
+
+.search-availability{max-width:740px}
+.search-availability h2{display:flex;align-items:center;gap:10px;font-size:18px}
+.search-availability p{margin:14px 0;max-width:64ch}
+.search-availability-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+.search-availability-actions .secondary{margin:0}
+.experimental-status{margin-bottom:20px;padding:12px;border:1px solid #343434;border-radius:4px}

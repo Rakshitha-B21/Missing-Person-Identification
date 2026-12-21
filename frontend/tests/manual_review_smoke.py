@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as temp:
         api = subprocess.Popen([
             sys.executable, "-m", "uvicorn", "backend.app.main:app",
             "--host", "127.0.0.1", "--port", str(API_PORT),
-        ], cwd=ROOT, env={**os.environ, "ADMIN_API_KEY": KEY,
+        ], cwd=ROOT, env={**{k: v for k, v in os.environ.items() if k != "MINIMUM_SIMILARITY"}, "ADMIN_API_KEY": KEY,
                           "MISSING_PERSON_DATA": str(scratch / "backend-data")},
             stdout=api_log, stderr=subprocess.STDOUT)
         ui = subprocess.Popen([
@@ -70,6 +70,10 @@ with tempfile.TemporaryDirectory() as temp:
                 page.get_by_placeholder("Enter access key").fill(KEY)
                 page.get_by_role("button", name="Authenticate").click()
                 page.get_by_role("heading", name="Review footage.").wait_for()
+                page.get_by_role("button", name="Experimental search").click()
+                page.get_by_role("heading", name="Experimental search unavailable").wait_for()
+                assert not page.get_by_text("Reference photograph", exact=True).is_visible()
+                page.get_by_role("button", name="Open Manual Review").click()
                 page.get_by_label("Open local video", exact=True).set_input_files(str(clip))
                 page.get_by_role("button", name="Bookmark frame").wait_for()
                 page.wait_for_function("document.querySelector('.manual-review video').readyState >= 2")
@@ -97,9 +101,9 @@ with tempfile.TemporaryDirectory() as temp:
                 page.get_by_role("button", name="Mark review complete").click()
                 page.get_by_role("heading", name="Review marked complete").wait_for()
                 page.get_by_role("button", name="Experimental search").click()
-                page.get_by_role("button", name="Manual review").click()
+                page.get_by_role("button", name="Manual review", exact=True).click()
                 assert page.get_by_role("textbox", name="Observation at", exact=False).input_value() == "Synthetic test pattern"
-                assert not any("/api/search" in url or "/api/jobs" in url for _, url in requests)
+                assert not any("/api/search/video" in url or "/api/jobs" in url for _, url in requests)
                 assert not any("synthetic.webm" in url for _, url in requests)
                 if os.environ.get("TRACE_TEST_SCREENSHOT"):
                     page.screenshot(path=os.environ["TRACE_TEST_SCREENSHOT"], full_page=True)

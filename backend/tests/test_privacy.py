@@ -70,6 +70,18 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/auth/logout", headers=self.headers).status_code, 200)
         self.assertEqual(self.client.get("/artifacts/fixture.txt").status_code, 401)
 
+    def test_search_availability_requires_auth_and_reports_unconfigured(self):
+        url = "/api/search/availability"
+        self.assertEqual(self.client.get(url).status_code, 401)
+        with patch.dict(os.environ):
+            os.environ.pop("MINIMUM_SIMILARITY", None)
+            result = self.client.get(url, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertFalse(result.json()["configured"])
+        self.assertIn("Manual review", result.json()["message"])
+        self.assertIn("no-store", result.headers["cache-control"])
+        self.assertNotIn("minimum_similarity", result.json())
+
     def test_invalid_admin_key_does_not_issue_cookie(self):
         r = self.client.post("/api/auth/verify", headers={"X-Admin-Key": "wrong"})
         self.assertEqual(r.status_code, 401)
