@@ -7,8 +7,9 @@ const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const stamp = (s:string) => s ? s.replace(".", ":") : "—";
 
 export default function App() {
-  const [key,setKey]=useState(sessionStorage.getItem("trace_admin_key")||"");
+  const [key,setKey]=useState("");
   const [authed,setAuthed]=useState(false);
+  useEffect(()=>{sessionStorage.removeItem("trace_admin_key")},[]);
   const [loginError,setLoginError]=useState("");
   const [query,setQuery]=useState<File|null>(null);
   const [video,setVideo]=useState<File|null>(null);
@@ -27,10 +28,14 @@ export default function App() {
 
   async function login(e:React.FormEvent) {
     e.preventDefault(); setLoginError("");
-    try { const r=await fetch(API+"/api/auth/verify",{method:"POST",headers}); if(!r.ok) throw new Error((await r.json()).detail||"Access denied"); sessionStorage.setItem("trace_admin_key",key); setAuthed(true); }
+    try { const r=await fetch(API+"/api/auth/verify",{method:"POST",headers,credentials:"include"}); if(!r.ok) throw new Error((await r.json()).detail||"Access denied"); setAuthed(true); }
     catch(err){setLoginError(err instanceof Error?err.message:"Could not connect to API");}
   }
-  function logout(){sessionStorage.removeItem("trace_admin_key");setAuthed(false);setKey("");setJob(null);setJobId("");}
+  function logout(){
+    void fetch(API+"/api/auth/logout",{method:"POST",headers,credentials:"include"}).catch(()=>{});
+    sessionStorage.removeItem("trace_admin_key");setAuthed(false);setKey("");setJob(null);setJobId("");
+    setQuery(null);setVideo(null);setError("");setLoginError("");setTab("search");
+  }
   async function startSearch(e:React.FormEvent){
     e.preventDefault();setError("");
     if(!query||!video){setError("Select both a query photograph and a CCTV recording.");return;}
