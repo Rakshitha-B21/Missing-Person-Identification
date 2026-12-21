@@ -358,3 +358,57 @@ reference photos, recordings, or biometric datasets are loaded.
   biometric artifacts without proper consent and authorization.
 - Restrict any demonstration to synthetic or explicitly consented educational
   data and human-reviewed, non-operational workflows.
+
+## Manual footage review
+
+The TRACE console opens in **Manual review** after administrator login. This
+mode lets a reviewer open a local recording, use playback or seek by a
+selectable interval, bookmark a displayed frame, and record observations.
+The reviewer can download bookmarked images and a JSON file of timestamps, observations, and manual review status.
+
+The recording and bookmarks stay in the browser memory. They are not uploaded,
+face-matched, or written to backend storage. Changing tabs within the console
+preserves the review session; signing out or reloading clears it. Download
+any needed evidence before leaving the session. Bookmarked images are
+browser-generated JPEG previews with a maximum dimension of 1280 pixels;
+retain original recordings separately for forensic use. Timestamps are
+elapsed video playback positions rather than wall-clock camera times.
+
+The mode does not require `MINIMUM_SIMILARITY`, a model checkpoint, or FFmpeg.
+Playback depends on the codecs supported by the user's browser. MP4 and WebM
+are recommended. Marking review complete records a manual workflow state;
+having zero bookmarks does not establish that a person is absent from the
+recording.
+
+For Windows local development, run from the project root (assuming your
+administrator key is configured in the existing `backend/.env`):
+
+```powershell
+python -m uvicorn backend.app.main:app --reload --env-file backend/.env --port 8000
+```
+
+In a second terminal:
+
+```powershell
+cd frontend
+npm install
+npm run dev -- --port 5173 --strictPort
+```
+
+Open `http://localhost:5173`, authenticate, and select **Manual review**.
+The experimental biometric search remains separate and unvalidated.
+
+### Manual review integration test
+
+With Python backend dependencies, Playwright, Chromium, FFmpeg, and the
+frontend npm dependencies installed, the following test starts isolated
+development servers and generates a synthetic test pattern:
+
+```powershell
+python frontend/tests/manual_review_smoke.py
+```
+
+It exercises login, local playback, seeking, frame capture, image and report
+downloads, manual completion with zero bookmarks, tab navigation, and logout
+without uploading a recording. An optional `CHROMIUM_PATH` environment
+variable points to an existing Chromium executable.

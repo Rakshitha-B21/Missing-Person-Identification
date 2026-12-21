@@ -1,5 +1,6 @@
 """Privacy regression tests using only synthetic, non-biometric content."""
-import importlib
+import importlib.util
+import sys
 import os
 import tempfile
 import time
@@ -19,7 +20,14 @@ class PrivacyTests(unittest.TestCase):
             "ADMIN_API_KEY": "test-only-key",
         })
         cls.env.start()
-        cls.api = importlib.import_module("backend.app.main")
+        # Isolate test-authentication fixtures from backend modules that another
+        # test may have imported before the temporary data environment was set.
+        spec = importlib.util.spec_from_file_location(
+            "_trace_privacy_test_api", Path(__file__).resolve().parents[1] / "app" / "main.py"
+        )
+        cls.api = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = cls.api
+        spec.loader.exec_module(cls.api)
         cls.job_id = "a" * 32
         job_dir = cls.api.JOBS_ROOT / cls.job_id
         job_dir.mkdir()
@@ -34,6 +42,7 @@ class PrivacyTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        sys.modules.pop("_trace_privacy_test_api", None)
         cls.env.stop()
         cls.temp.cleanup()
 
