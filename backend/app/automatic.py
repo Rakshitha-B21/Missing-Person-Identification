@@ -2,6 +2,7 @@
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import sys
@@ -28,9 +29,13 @@ def checkpoint_hash(path, size, modified):
     return digest(path)
 
 
+def profile_file(base, checkpoint):
+    return base / ("metric-cutoff.json" if checkpoint.name == "resnet50_metric.pth" else "pilot-cutoff.json")
+
+
 def profile(base, checkpoint):
     try:
-        data = json.loads((base / "pilot-cutoff.json").read_text(encoding="utf-8"))
+        data = json.loads(profile_file(base, checkpoint).read_text(encoding="utf-8"))
         score = float(data["threshold"])
         stat = checkpoint.stat()
         if (0 < score <= 1 and data["accepted_negative"] == 0 and data["accepted_genuine"] > 0
@@ -38,6 +43,8 @@ def profile(base, checkpoint):
             return score
     except (OSError, ValueError, TypeError, KeyError):
         pass
+    if checkpoint.name == "resnet50_metric.pth":
+        raise HTTPException(409, "No passing candidate profile. Run python -m backend.app.finetune --verify-only")
     raise HTTPException(409, "From the project root run python -m backend.app.verify_epoch67 and check the report.")
 
 
@@ -151,15 +158,18 @@ def routes(api):
     router = APIRouter(prefix="/api/automatic", dependencies=[Depends(api.require_admin)])
 
     def config():
-        path = ROOT / "checkpoints/resnet50_epoch67.pth"
+        choice = os.environ.get("AUTOMATIC_MODEL", "epoch67")
+        if choice not in {"epoch67", "metric"}:
+            raise HTTPException(409, "AUTOMATIC_MODEL must be epoch67 or metric.")
+        path = ROOT / "checkpoints" / f"resnet50_{choice}.pth"
         return path, profile(api.DATA_ROOT, path)
 
     @router.get("/availability")
     def availability(response: Response):
         response.headers["Cache-Control"] = "no-store"
-        _, cutoff = config()
+        path, cutoff = config()
         result = {"threshold": cutoff}
-        summary = api.DATA_ROOT / "pilot-cutoff.json"
+        summary = profile_file(api.DATA_ROOT, path)
         if summary.is_file():
             data = json.loads(summary.read_text(encoding="utf-8"))
             if data.get("heldout_genuine"):

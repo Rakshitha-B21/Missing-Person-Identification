@@ -95,7 +95,7 @@ def evaluate(selected, vectors, cutoff):
                 genuine_accept_rate=yes / genuine, false_accept_rate=false / other)
 
 
-def main():
+def main(candidate=False):
     from dotenv import load_dotenv
     import torch
     from torch.utils.data import DataLoader
@@ -105,15 +105,30 @@ def main():
     load_dotenv(ROOT / "backend/.env")
     base = Path(os.getenv("MISSING_PERSON_DATA", ROOT / "backend/data")).resolve()
     base.mkdir(parents=True, exist_ok=True)
-    target = base / "pilot-cutoff.json"
+    target = base / ("metric-cutoff.json" if candidate else "pilot-cutoff.json")
     checkpoint = ROOT / "checkpoints/resnet50_epoch67.pth"
     folder = ROOT / "dataset/QMUL-SurvFace/Face_Verification_Test_Set"
-    cutoff, excluded = develop(ev.OUTPUT)
+    if candidate:
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        checkpoint = ROOT / "checkpoints/resnet50_metric.pth"
+        before = digest(checkpoint)
+        with TemporaryDirectory() as temp:
+            output = Path(temp) / "metric-pilot"
+            with patch.object(ev, "OUTPUT", output), patch.object(ev, "CHECKPOINT", checkpoint):
+                ev.run_extraction(8, ev.DEFAULT_UNMATED_LIMIT, 42)
+            cutoff, excluded = develop(output)
+        if digest(checkpoint) != before:
+            raise RuntimeError("Candidate changed during pilot")
+    else:
+        cutoff, excluded = develop(ev.OUTPUT)
     print(f"Fixed development cutoff {cutoff:.8f}", flush=True)
     fingerprint = digest(checkpoint)
     state = ev.load_checkpoint(checkpoint)
     ev.validate_checkpoint_architecture(state)
-    if state.get("epoch") != 67:
+    if candidate and state.get("source_sha256") != digest(ROOT / "checkpoints/resnet50_epoch67.pth"):
+        raise ValueError("Candidate does not match the current source weights")
+    if not candidate and state.get("epoch") != 67:
         raise ValueError("Expected an epoch-67 checkpoint")
     mapping = ev.validate_identity_mapping(state["identity_to_label"])
     excluded.update(identity(key) for key in mapping)
@@ -138,7 +153,7 @@ def main():
             if step % 20 == 0 or len(vectors) == len(names):
                 print(f"{len(vectors)}/{len(names)} images", flush=True)
     report = evaluate(selected, vectors, cutoff)
-    report.update(sha256=fingerprint, source="epoch67-pairs-v1")
+    report.update(sha256=fingerprint, source="metric-pairs-v1" if candidate else "epoch67-pairs-v1")
     if digest(checkpoint) != fingerprint:
         raise RuntimeError("Checkpoint changed during verification")
     print(json.dumps(report, indent=2))
@@ -146,11 +161,14 @@ def main():
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(report, indent=2), encoding="utf-8")
         temp.replace(path)
-    save(base / "epoch67-verification.json")
+    save(base / ("metric-verification.json" if candidate else "epoch67-verification.json"))
     if report["accepted_negative"] or not report["accepted_genuine"]:
         target.unlink(missing_ok=True)
         raise SystemExit("Independent check failed. Automatic search disabled. Manual Review remains available.")
     save(target)
+    if candidate:
+        print("Passed screening. Check genuine_accept_rate and missed detections before opting in with AUTOMATIC_MODEL=metric in backend/.env and restarting the API.")
+        return
     print("Candidate review enabled. Check genuine_accept_rate for missed matches. CCTV accuracy remains unknown.")
 
 
