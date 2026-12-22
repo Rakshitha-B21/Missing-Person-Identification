@@ -33,6 +33,19 @@ def unit(x):
     return x / lengths
 
 
+def compare_rates(pos, neg):
+    # Diagnostic only. Take the next representable score above the budget boundary
+    # so ties never push the observed false-accept rate above the requested limit.
+    descending = np.sort(neg)[::-1]
+    rows = []
+    for budget in (0., .0001, .001, .01):
+        boundary = descending[int(budget * len(neg))]
+        cutoff = float(np.nextafter(boundary, np.inf))
+        rows.append(dict(limit=budget, false=float((neg >= cutoff).mean()),
+                         genuine=float((pos >= cutoff).mean())))
+    return rows
+
+
 def develop(folder, report=None):
     def read(split):
         names = (folder / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
@@ -60,7 +73,7 @@ def develop(folder, report=None):
     cutoff = float(neg.max()) + 1e-6
     usable = bool(0 < cutoff <= 1 and (pos >= cutoff).any())
     if report is not None:
-        report.update(max_genuine=float(pos.max()), max_impostor=float(neg.max()),
+        report.update(equal_limits=compare_rates(pos, neg), max_genuine=float(pos.max()), max_impostor=float(neg.max()),
                       genuine_count=len(pos), impostor_count=len(neg), usable=usable,
                       pilot_only=[dict(cutoff=t, genuine_accept_rate=float((pos >= t).mean()),
                                        false_accept_rate=float((neg >= t).mean()))
@@ -104,7 +117,8 @@ def evaluate(selected, vectors, cutoff):
                 genuine_accept_rate=yes / genuine, false_accept_rate=false / other)
 
 
-def main(candidate=False):
+def main(candidate=False, contrastive=False):
+    kind = "contrastive" if contrastive else "metric"
     from dotenv import load_dotenv
     import torch
     from torch.utils.data import DataLoader
@@ -114,38 +128,45 @@ def main(candidate=False):
     load_dotenv(ROOT / "backend/.env")
     base = Path(os.getenv("MISSING_PERSON_DATA", ROOT / "backend/data")).resolve()
     base.mkdir(parents=True, exist_ok=True)
-    target = base / ("metric-cutoff.json" if candidate else "pilot-cutoff.json")
+    target = base / (f"{kind}-cutoff.json" if candidate else "pilot-cutoff.json")
     checkpoint = ROOT / "checkpoints/resnet50_epoch67.pth"
     folder = ROOT / "dataset/QMUL-SurvFace/Face_Verification_Test_Set"
     if candidate:
         from unittest.mock import patch
-        checkpoint = ROOT / "checkpoints/resnet50_metric.pth"
+        checkpoint = ROOT / f"checkpoints/resnet50_{kind}.pth"
         before = digest(checkpoint)
-        output = base / "metric-pilot-v1" / before
+        output = base / f"{kind}-pilot-v1" / before
         if not output.exists():
             with patch.object(ev, "OUTPUT", output), patch.object(ev, "CHECKPOINT", checkpoint):
                 ev.run_extraction(8, ev.DEFAULT_UNMATED_LIMIT, 42)
         else:
             print("Reusing saved candidate features", flush=True)
-        comparison = {"metric": {}}
-        cutoff, excluded = develop(output, comparison["metric"])
+        comparison = {kind: {}}
+        cutoff, excluded = develop(output, comparison[kind])
         splits = ("gallery", "mated_probe", "unmated_probe")
-        if all((ev.OUTPUT / f"{split}_filenames.txt").is_file() and
-               (ev.OUTPUT / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
-               == (output / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
-               for split in splits):
-            comparison["epoch67_saved_pilot"] = {}
-            develop(ev.OUTPUT, comparison["epoch67_saved_pilot"])
-        else:
-            print("Original pilot missing or different image ordering. Skipping comparison.")
-        report_path = base / "pilot-comparison.json"
+        baselines = {"epoch67_saved_pilot": ev.OUTPUT}
+        metric = ROOT / "checkpoints/resnet50_metric.pth"
+        if contrastive and metric.is_file():
+            baselines["metric"] = base / "metric-pilot-v1" / digest(metric)
+        for label, folder_path in baselines.items():
+            if all((folder_path / f"{split}_filenames.txt").is_file() and
+                   (folder_path / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
+                   == (output / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
+                   for split in splits):
+                comparison[label] = {}
+                develop(folder_path, comparison[label])
+            else:
+                print(f"Skipping {label}: unavailable or different image ordering.")
+        report_path = base / ("contrastive-comparison.json" if contrastive else "pilot-comparison.json")
         report_path.write_text(json.dumps(comparison, indent=2), encoding="utf-8")
         print("Pilot diagnostics only:", report_path)
         for label, stats in comparison.items():
             print(label, "max genuine", stats["max_genuine"], "max impostor", stats["max_impostor"])
+            for row in stats["equal_limits"]:
+                print(f"  false limit {row['limit']:.3%} observed {row['false']:.5%} genuine {row['genuine']:.3%}")
             for row in stats["pilot_only"]:
                 print(f"  cutoff {row['cutoff']:.6f} genuine {row['genuine_accept_rate']:.3%} false {row['false_accept_rate']:.5%}")
-        if not comparison["metric"]["usable"]:
+        if not comparison[kind]["usable"]:
             target.unlink(missing_ok=True)
             raise SystemExit("No usable candidate cutoff. Features saved. Automatic candidate search remains disabled.")
         if digest(checkpoint) != before:
@@ -183,7 +204,7 @@ def main(candidate=False):
             if step % 20 == 0 or len(vectors) == len(names):
                 print(f"{len(vectors)}/{len(names)} images", flush=True)
     report = evaluate(selected, vectors, cutoff)
-    report.update(sha256=fingerprint, source="metric-pairs-v1" if candidate else "epoch67-pairs-v1")
+    report.update(sha256=fingerprint, source=f"{kind}-pairs-v1" if candidate else "epoch67-pairs-v1")
     if digest(checkpoint) != fingerprint:
         raise RuntimeError("Checkpoint changed during verification")
     print(json.dumps(report, indent=2))
@@ -191,13 +212,13 @@ def main(candidate=False):
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(report, indent=2), encoding="utf-8")
         temp.replace(path)
-    save(base / ("metric-verification.json" if candidate else "epoch67-verification.json"))
+    save(base / (f"{kind}-verification.json" if candidate else "epoch67-verification.json"))
     if report["accepted_negative"] or not report["accepted_genuine"]:
         target.unlink(missing_ok=True)
         raise SystemExit("Independent check failed. Automatic search disabled. Manual Review remains available.")
     save(target)
     if candidate:
-        print("Passed screening. Check genuine_accept_rate and missed detections before opting in with AUTOMATIC_MODEL=metric in backend/.env and restarting the API.")
+        print(f"Passed screening. Check genuine_accept_rate and missed detections before opting in with AUTOMATIC_MODEL={kind} in backend/.env and restarting the API.")
         return
     print("Candidate review enabled. Check genuine_accept_rate for missed matches. CCTV accuracy remains unknown.")
 

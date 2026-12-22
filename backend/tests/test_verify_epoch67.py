@@ -50,6 +50,13 @@ class PairTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 develop(root)
 
+    def test_rate_limits(self):
+        from backend.app.verify_epoch67 import compare_rates
+        rates = compare_rates(np.array([.8, .4]), np.array([.6] * 1000))
+        for row in rates:
+            self.assertLessEqual(row["false"], row["limit"])
+            self.assertEqual(row["genuine"], .5)
+
     def test_invalid_embeddings(self):
         with self.assertRaises(ValueError):
             unit(np.zeros((2, 512)))

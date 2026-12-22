@@ -30,6 +30,8 @@ def checkpoint_hash(path, size, modified):
 
 
 def profile_file(base, checkpoint):
+    if checkpoint.name == "resnet50_contrastive.pth":
+        return base / "contrastive-cutoff.json"
     return base / ("metric-cutoff.json" if checkpoint.name == "resnet50_metric.pth" else "pilot-cutoff.json")
 
 
@@ -43,6 +45,8 @@ def profile(base, checkpoint):
             return score
     except (OSError, ValueError, TypeError, KeyError):
         pass
+    if checkpoint.name == "resnet50_contrastive.pth":
+        raise HTTPException(409, "No passing contrastive profile. Check contrastive-comparison.json.")
     if checkpoint.name == "resnet50_metric.pth":
         raise HTTPException(409, "No passing candidate profile. Run python -m backend.app.finetune --verify-only")
     raise HTTPException(409, "From the project root run python -m backend.app.verify_epoch67 and check the report.")
@@ -159,8 +163,8 @@ def routes(api):
 
     def config():
         choice = os.environ.get("AUTOMATIC_MODEL", "epoch67")
-        if choice not in {"epoch67", "metric"}:
-            raise HTTPException(409, "AUTOMATIC_MODEL must be epoch67 or metric.")
+        if choice not in {"epoch67", "metric", "contrastive"}:
+            raise HTTPException(409, "AUTOMATIC_MODEL must be epoch67, metric or contrastive.")
         path = ROOT / "checkpoints" / f"resnet50_{choice}.pth"
         return path, profile(api.DATA_ROOT, path)
 

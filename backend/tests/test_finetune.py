@@ -29,6 +29,12 @@ class FineTuneTests(unittest.TestCase):
             with patch.object(ft, "SOURCE", source), patch.object(ft, "OUTPUT", output), patch.object(
                     ft, "QMULSurvFaceDataset", return_value=dataset):
                 ft.train()
+                old_hash = ft.digest(output)
+                ft.train(contrastive=True)
+                self.assertEqual(old_hash, ft.digest(output))
+                new = root / "resnet50_contrastive.pth"
+                self.assertEqual(ft.load_checkpoint(new)["epoch"], 77)
+                self.assertNotEqual(profile_file(root, output), profile_file(root, new))
                 with self.assertRaises(SystemExit):
                     ft.train()
             self.assertEqual(sha, ft.digest(source))

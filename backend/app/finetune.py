@@ -31,7 +31,17 @@ def metric_loss(z, labels):
     return F.relu(.2 + hardest_negative - hardest_positive).mean()
 
 
-def fit(model, data, mapping, device, epochs):
+def contrastive_loss(z, labels):
+    # Paired batches: each image has one positive, all other identities are negatives.
+    scores = z @ z.T / .07
+    diagonal = torch.eye(len(z), dtype=torch.bool, device=z.device)
+    positives = (labels[:, None] == labels[None, :]) & ~diagonal
+    if len(z) < 4 or not (positives.sum(1) == 1).all():
+        raise ValueError("Expected two distinct images per identity and at least two identities")
+    return F.cross_entropy(scores.masked_fill(diagonal, -torch.inf), positives.long().argmax(1))
+
+
+def fit(model, data, mapping, device, epochs, contrastive=False):
     rng = random.Random(67)
     by_index = {index: mapping[name] for name, index in data.class_to_idx.items() if name in mapping}
     groups = defaultdict(list)
@@ -60,18 +70,19 @@ def fit(model, data, mapping, device, epochs):
     # Keep the epoch-67 BN running statistics fixed for small balanced batches.
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=0.00005)
+    width = 128 if contrastive else 32
     for epoch in range(epochs):
         rng.shuffle(available)
         losses = []
-        for start in range(0, len(available), 32):
-            keys = available[start:start+32]
+        for start in range(0, len(available), width):
+            keys = available[start:start+width]
             if len(keys) == 1:
                 keys.append(available[0])
             rows = [i for key in keys for i in rng.sample(offsets[key], 2)]
             labels = torch.tensor(keys, device=device).repeat_interleave(2)
             optimizer.zero_grad(set_to_none=True)
             z = F.normalize(model.embedding_bn(model.embedding(bank[rows].to(device))), dim=1)
-            loss = metric_loss(z, labels) + .2 * F.cross_entropy(model.classifier(z), labels)
+            loss = contrastive_loss(z, labels) if contrastive else metric_loss(z, labels) + .2 * F.cross_entropy(model.classifier(z), labels)
             if not torch.isfinite(loss):
                 raise RuntimeError("Non-finite training loss")
             loss.backward()
@@ -82,8 +93,10 @@ def fit(model, data, mapping, device, epochs):
     return model.cpu()
 
 
-def train():
-    if OUTPUT.exists():
+def train(contrastive=False):
+    output = SOURCE.with_name("resnet50_contrastive.pth") if contrastive else OUTPUT
+    epochs = 10 if contrastive else 3
+    if output.exists():
         raise SystemExit("Candidate already exists. Use --verify-only to check it without retraining.")
     torch.manual_seed(67)
     fingerprint = digest(SOURCE)
@@ -96,28 +109,29 @@ def train():
     model.load_state_dict(state["model_state_dict"])
     del state
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    fit(model, QMULSurvFaceDataset(), mapping, device, 3)
+    fit(model, QMULSurvFaceDataset(), mapping, device, epochs, contrastive)
     if digest(SOURCE) != fingerprint:
         raise RuntimeError("Source changed during training")
-    with NamedTemporaryFile(dir=OUTPUT.parent, delete=False) as tmp:
+    with NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
         pending = Path(tmp.name)
     try:
-        torch.save(dict(architecture="resnet50", epoch=70, source_sha256=fingerprint,
+        torch.save(dict(architecture="resnet50", epoch=67 + epochs, source_sha256=fingerprint,
                         identity_to_label=mapping, model_state_dict=model.state_dict()), pending)
         # Create only if absent, so concurrent runs cannot replace an existing model.
         import shutil
-        with pending.open("rb") as src, OUTPUT.open("xb") as dest:
+        with pending.open("rb") as src, output.open("xb") as dest:
             shutil.copyfileobj(src, dest)
     finally:
         pending.unlink(missing_ok=True)
-    print(f"Saved candidate {OUTPUT}", flush=True)
+    print(f"Saved candidate {output}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--contrastive", action="store_true", help="Train a separate paired contrastive projection")
     args = parser.parse_args()
     if not args.verify_only:
-        train()
+        train(args.contrastive)
     from .verify_epoch67 import main
-    main(candidate=True)
+    main(candidate=True, contrastive=args.contrastive)
