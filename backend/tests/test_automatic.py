@@ -82,6 +82,13 @@ class AutomaticTests(unittest.TestCase):
             self.assertEqual(bad["status"], "failed")
             self.assertNotIn("outcome", bad)
 
+    def test_failed_pilot_message(self):
+        (self.root / "pilot-cutoff.json").unlink()
+        (self.root / "sface-comparison.json").write_text('{"epoch67":{"usable":false}}')
+        response = self.client.get(self.url + "/availability", headers=self.auth)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("failed the saved pilot", response.json()["detail"])
+
     def test_wrong_checkpoint(self):
         self.weights.write_bytes(b"wrong checkpoint")
         self.assertEqual(self.client.get(self.url + "/availability", headers=self.auth).status_code, 409)

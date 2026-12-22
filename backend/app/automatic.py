@@ -49,7 +49,16 @@ def profile(base, checkpoint):
         raise HTTPException(409, "No passing contrastive profile. Check contrastive-comparison.json.")
     if checkpoint.name == "resnet50_metric.pth":
         raise HTTPException(409, "No passing candidate profile. Run python -m backend.app.finetune --verify-only")
-    raise HTTPException(409, "From the project root run python -m backend.app.verify_epoch67 and check the report.")
+    for filename, label in (("sface-comparison.json", "epoch67"),
+                            ("contrastive-comparison.json", "epoch67_saved_pilot"),
+                            ("pilot-comparison.json", "epoch67_saved_pilot")):
+        try:
+            report = json.loads((base / filename).read_text(encoding="utf-8"))
+            if report[label]["usable"] is False:
+                raise HTTPException(409, "Epoch 67 failed the saved pilot check. No cutoff accepted a genuine match while rejecting all false matches. Repeating the same check will not enable search.")
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    raise HTTPException(409, "Epoch 67 requires a passing calibration profile. For a new pilot run python -m backend.app.verify_epoch67.")
 
 
 @lru_cache(maxsize=1)

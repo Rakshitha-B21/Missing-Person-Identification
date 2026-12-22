@@ -1,4 +1,4 @@
-import {useEffect, useState} from "react";
+import {useEffect, useRef, useState} from "react";
 import {Camera, Download, Search, Video} from "lucide-react";
 import "./automatic.css";
 
@@ -31,6 +31,44 @@ function Evidence({url,headers,name,alt}:{url:string;headers:Headers;name:string
   if(!image)return <span>Loading…</span>;
   return <div><a aria-label={"View "+alt} href={image} target="_blank" rel="noreferrer"><img src={image} alt={alt}/></a>
     <a className="auto-link" download={name} href={image}><Download size={14}/>{alt}</a></div>
+}
+
+function LocalPreview({file}:{file:File}){
+  const ref=useRef<HTMLVideoElement>(null);
+  const [ready,setReady]=useState(false);
+  const [error,setError]=useState("");
+  useEffect(()=>{
+    const player=ref.current!;
+    const url=URL.createObjectURL(file);
+    setReady(false);setError("");player.src=url;
+    return ()=>{player.pause();player.removeAttribute("src");URL.revokeObjectURL(url)};
+  },[file]);
+  function save(){
+    const player=ref.current;
+    if(!player||player.readyState<2||player.seeking)return;
+    player.pause();
+    const canvas=document.createElement("canvas");
+    canvas.width=player.videoWidth;canvas.height=player.videoHeight;
+    const ctx=canvas.getContext("2d");
+    if(!ctx){setError("Frame capture unavailable.");return}
+    ctx.drawImage(player,0,0);
+    const name="unverified-"+stamp(player.currentTime).replace(/:/g,"-")+".png";
+    canvas.toBlob(blob=>{
+      if(!blob){setError("Could not save this frame.");return}
+      const link=document.createElement("a");
+      link.href=URL.createObjectURL(blob);link.download=name;link.click();
+      window.setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+    });
+  }
+  return <section className="panel">
+    <h2>Local video preview</h2>
+    <p>Unverified footage · No upload or face matching. Pause or seek to inspect a frame.</p>
+    <video controls preload="auto" ref={ref} style={{width:"100%",maxHeight:360}}
+      onLoadedData={()=>setReady(true)} onSeeking={()=>setReady(false)} onSeeked={()=>setReady(true)}
+      onError={()=>{setReady(false);setError("Browser preview unavailable. Try a browser-compatible MP4 or WebM.")}}/>
+    {error&&<p role="alert">{error}</p>}
+    <button className="secondary" disabled={!ready} onClick={save}>Download unverified frame</button>
+  </section>
 }
 
 export default function AutomaticDetection({api,headers}:{api:string;headers:Headers}){
@@ -106,8 +144,9 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
       {problem&&<div className="auto-row"><span role="alert" className="error">{problem}</span>
         <button className="secondary" onClick={()=>active?recheck(poll+1):retry(attempt+1)}>{active?"Retry status":"Check configuration"}</button></div>}
       {threshold && recall!==undefined && <p role="status">The model detected {(recall*100).toFixed(2)}% of same-person comparisons in the offline check. CCTV results may differ. Use Manual Review to check for missed appearances.</p>}
-      <p>{threshold?"Pilot cosine cutoff "+threshold.toFixed(5)+" · Review candidates manually. A score does not establish identity.":"The local calibration profile is required before upload."}</p>
+      <p>{threshold?"Pilot cosine cutoff "+threshold.toFixed(5)+" · Review candidates manually. A score does not establish identity.":"Search is disabled until calibration passes. Select a CCTV video to preview it locally."}</p>
     </section>
+    {video&&!threshold&&<LocalPreview file={video}/>}
     {active&&job&&<section className="panel" role="status"><b>{job.stage||"Queued"}</b>
       <progress max="100" value={percent}/>{job.samples} frames sampled {percent!==undefined&&" · "+percent+"% of timeline"}</section>}
     {job?.status==="failed"&&<section className="panel" role="alert"><h2>Processing error</h2><p>{job.error}</p></section>}
