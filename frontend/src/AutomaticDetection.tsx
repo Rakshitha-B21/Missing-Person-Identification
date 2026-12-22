@@ -4,7 +4,7 @@ import "./automatic.css";
 
 type Headers = {"X-Admin-Key":string};
 type Frame = {frame:number;seconds:number;score:number;group:number};
-type Job = {review_only?:boolean;id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
+type Job = {chunks?:number;qualified?:number;usable?:number;top_k?:number;review_only?:boolean;id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
   threshold:number;samples:number;seconds?:number;duration?:number;groups?:number;frames?:Frame[]};
 
 function stamp(seconds:number){
@@ -85,6 +85,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
   const [problem,setProblem]=useState("");
   const [job,setJob]=useState<Job>();
   const [sending,setSending]=useState(false);
+  const [limit,setLimit]=useState(25);
   const [page,setPage]=useState(0);
   const [confirmed,confirmFrame]=useState<number>();
   const [poll,recheck]=useState(0);
@@ -123,7 +124,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
     const body=new FormData();body.append("query_image",photo);body.append("video",video);
     setSending(true);setProblem("");setJob(undefined);setPage(0);confirmFrame(undefined);
     try{
-      const r=await fetch(endpoint+"?fpm="+fpm+(pilot?"&review_only=true":""),{method:"POST",headers,body});
+      const r=await fetch(endpoint+"?fpm="+fpm+"&top_k="+limit+(pilot?"&review_only=true":""),{method:"POST",headers,body});
       const result=await r.json();
       if(!r.ok)throw Error(typeof result.detail==="string"?result.detail:"Check both files and retry.");
       setJob(result);
@@ -147,7 +148,8 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
         <label><input type="checkbox" checked={agreed} disabled={!!active||sending} onChange={e=>setAgreed(e.target.checked)}/> I understand these frames cannot establish identity or absence.</label>
       </div>}
       <div className="auto-row"><label>Frames per minute <select disabled={active||sending} value={fpm} onChange={e=>setFpm(Number(e.target.value))}>{[1,5,10,15,30,60,120].map(n=><option key={n}>{n}</option>)}</select></label>
-        <button className="primary" disabled={!photo||!video||active||sending||!threshold||Boolean(pilot&&!agreed)} onClick={start}><Search size={16}/>{sending?"Uploading…":pilot?"Search for candidates":"Start Search"}</button></div>
+        <label>Top frames <input style={{width:76,padding:8}} type="number" min="1" max="100" value={limit||""} disabled={active||sending} onChange={e=>setLimit(Number(e.target.value))}/></label>
+        <button className="primary" disabled={!Number.isInteger(limit)||limit<1||limit>100||!photo||!video||active||sending||!threshold||Boolean(pilot&&!agreed)} onClick={start}><Search size={16}/>{sending?"Uploading…":pilot?"Search for candidates":"Start Search"}</button></div>
       {problem&&<div className="auto-row"><span role="alert" className="error">{problem}</span>
         <button className="secondary" onClick={()=>active?recheck(poll+1):retry(attempt+1)}>{active?"Retry status":"Check configuration"}</button></div>}
       {threshold && recall!==undefined && <p role="status">The model detected {(recall*100).toFixed(2)}% of same-person comparisons in the offline check. CCTV results may differ. Use Manual Review to check for missed appearances.</p>}
@@ -155,22 +157,22 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
     </section>
     {video&&(!threshold||pilot)&&!active&&!job&&<LocalPreview file={video}/>}
     {active&&job&&<section className="panel" role="status"><b>{job.stage||"Queued"}</b>
-      <progress max="100" value={percent}/>{job.samples} frames sampled {percent!==undefined&&" · "+percent+"% of timeline"}</section>}
+      <progress max="100" value={percent}/>{job.chunks||0} chunks · {job.samples} frames sampled {percent!==undefined&&" · "+percent+"% of timeline"}</section>}
     {job?.status==="failed"&&<section className="panel" role="alert"><h2>Processing error</h2><p>{job.error}</p></section>}
-    {job?.status==="completed"&&<section className="panel">
+    {job&&(job.status==="completed"||(active&&frames.length>0))&&<section className="panel">
       <div className="auto-summary"><Evidence url={url} headers={headers} name="query.jpg" alt="Reference"/>
-      <div><h2>{job.outcome==="no_candidates"?"No candidate frames · Inconclusive":job.outcome==="review"?job.review_only?"Unverified candidate frames":confirmed?"PERSON FOUND · Reviewer confirmed":"Potential match · Review required":job.outcome==="no_faces"?"No usable faces detected":"PERSON NOT FOUND"}</h2>
+      <div><h2>{active?"Provisional results · Search in progress":job.outcome==="no_candidates"?"No candidate frames · Inconclusive":job.outcome==="review"?job.review_only?"Unverified candidate frames":confirmed?"PERSON FOUND · Reviewer confirmed":"Potential match · Review required":job.outcome==="no_faces"?"No usable faces detected":"PERSON NOT FOUND"}</h2>
       {job.review_only&&<p>Review only. A person may have been missed. Neither identity nor absence is established.</p>}
       {job.outcome==="not_found"&&<p>The uploaded person was not detected in the selected CCTV video.</p>}
       {job.outcome==="no_faces"&&<p>Inconclusive. Try clearer footage.</p>}
-      <p>{job.filename} · {job.samples} sampled frames · {frames.length} candidate frames · {job.groups} time groups</p>
+      <p>{job.filename} · {job.samples} sampled frames · {job.usable||0} usable face detections · Showing {frames.length} of {job.qualified??frames.length} qualifying frames by similarity · {job.groups} time groups</p>
       <p>Only sampled frames were checked. A missed appearance is possible.</p>
       {confirmed&&<button className="secondary" onClick={()=>confirmFrame(undefined)}>Undo confirmation for frame {confirmed}</button>}</div></div>
       <div className="auto-gallery">{frames.slice(page*12,page*12+12).map(f=><article key={f.frame}>
         <div className="auto-images"><Evidence url={url} name={"frame-"+f.frame+".png"} headers={headers} alt="Full frame"/>
         <Evidence url={url} name={"crop-"+f.frame+".jpg"} headers={headers} alt="Face crop"/></div>
         <b>{stamp(f.seconds)} · Frame {f.frame}</b><p>Group {f.group} · Cosine similarity {f.score.toFixed(4)}</p>
-        {!job.review_only&&<button className="secondary" disabled={!!confirmed} onClick={()=>{if(window.confirm("Confirm this sighting based on independent human review? This decision lasts only for this session."))confirmFrame(f.frame)}}>{confirmed===f.frame?"Confirmed":"Confirm sighting"}</button>}
+        {!active&&!job.review_only&&<button className="secondary" disabled={!!confirmed} onClick={()=>{if(window.confirm("Confirm this sighting based on independent human review? This decision lasts only for this session."))confirmFrame(f.frame)}}>{confirmed===f.frame?"Confirmed":"Confirm sighting"}</button>}
       </article>)}</div>
       {frames.length>12&&<div className="auto-row"><button className="secondary" disabled={!page} onClick={()=>setPage(page-1)}>Previous</button>
         {page+1} / {Math.ceil(frames.length/12)}<button className="secondary" disabled={(page+1)*12>=frames.length} onClick={()=>setPage(page+1)}>Next</button></div>}

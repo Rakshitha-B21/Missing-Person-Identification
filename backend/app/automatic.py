@@ -1,4 +1,6 @@
 """Authenticated single-recording review jobs. Heavy dependencies load on demand."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import math
@@ -102,7 +104,7 @@ def encoder(checkpoint, signature):
     return encode
 
 
-def analyze(directory, video, encode, threshold, fpm, update):
+def analyze(directory, video, encode, threshold, fpm, update, top_k=25):
     import av
     from PIL import Image, ImageOps
     try:
@@ -121,7 +123,59 @@ def analyze(directory, video, encode, threshold, fpm, update):
     sampled = usable = group = 0
     previous = None
     step = 60 / fpm
-    with av.open(str(video), options={"protocol_whitelist": "file", "format_whitelist": "mov,avi,matroska,webm"}) as source:
+    chunks = qualified = 0
+    pending = deque()
+    workers = max(1, min(2, int(os.getenv("CCTV_CHUNK_WORKERS", "2"))))
+    # Only sample frames are queued. Decode once to preserve variable-rate timestamps.
+    def compare(batch):
+        results = []
+        for number, seconds, frame in batch:
+            rgb = frame.to_image()
+            rows = encode(rgb)
+            best = None
+            for vector, face in rows:
+                score = float(ref @ vector)
+                if not math.isfinite(score):
+                    raise InvalidMedia("Invalid score. Check the model.")
+                if score >= threshold and (best is None or score > best[0]):
+                    best = (min(1, score), face, rgb)
+            results.append((number, seconds, len(rows), best))
+        return results
+
+    def publish():
+        nonlocal sampled, usable, group, previous, chunks, qualified
+        # Merge in timeline order so groups span chunk boundaries.
+        retired = []
+        for number, seconds, faces, best in pending.popleft().result():
+            sampled += 1
+            usable += faces
+            if best is None:
+                continue
+            qualified += 1
+            if previous is None or seconds - previous > step * 1.5:
+                group += 1
+            previous = seconds
+            score, crop, rgb = best
+            if len(records) == top_k and score <= records[-1]["score"]:
+                continue
+            rgb.save(directory / f"frame-{number}.png", compress_level=2)
+            crop.save(directory / f"crop-{number}.jpg", quality=95)
+            records.append(dict(frame=number, seconds=seconds, score=score, group=group))
+            records.sort(key=lambda row: (-row["score"], row["frame"]))
+            if len(records) > top_k:
+                retired.append(records.pop()["frame"])
+        chunks += 1
+        update(stage="Ranking sampled frames", samples=sampled, seconds=seconds,
+               duration=duration, usable=usable, chunks=chunks, frames=records.copy(),
+               groups=group, qualified=qualified)
+        for number in retired:
+            for name in (f"frame-{number}.png", f"crop-{number}.jpg"):
+                try:
+                    (directory / name).unlink(missing_ok=True)
+                except PermissionError:
+                    log.warning("Frame still open during ranking: %s", name)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool, av.open(str(video), options={"protocol_whitelist": "file", "format_whitelist": "mov,avi,matroska,webm"}) as source:
         if not source.streams.video:
             raise InvalidMedia("No video stream. Select another recording.")
         stream = source.streams.video[0]
@@ -130,6 +184,7 @@ def analyze(directory, video, encode, threshold, fpm, update):
         start = last = None
         next_sample = 0
         count = 0
+        batch = []
         for count, frame in enumerate(source.decode(stream), 1):
             if frame.is_corrupt or frame.time is None or not math.isfinite(frame.time):
                 raise InvalidMedia("Corrupt video or missing timestamps. Re-export the recording.")
@@ -139,28 +194,23 @@ def analyze(directory, video, encode, threshold, fpm, update):
             if last is not None and elapsed < last:
                 raise InvalidMedia("Recording timestamps are out of order.")
             last = elapsed
+            if pending and pending[0].done():
+                publish()
             if elapsed + 1e-6 < next_sample:
                 continue
             next_sample = (math.floor((elapsed + 1e-6) / step) + 1) * step
-            rgb = frame.to_image()
-            rows = encode(rgb)
-            sampled += 1
-            usable += len(rows)
-            update(stage="Comparing sampled frames", samples=sampled, seconds=elapsed,
-                   duration=duration, usable=usable)
-            if not rows:
-                continue
-            score, crop = max(((float(ref @ vector), face) for vector, face in rows), key=lambda x: x[0])
-            if not math.isfinite(score):
-                raise InvalidMedia("Invalid score. Check the model.")
-            if score < threshold:
-                continue
-            if previous is None or elapsed - previous > step * 1.5:
-                group += 1
-            previous = elapsed
-            rgb.save(directory / f"frame-{count}.png")
-            crop.save(directory / f"crop-{count}.jpg", quality=95)
-            records.append(dict(frame=count, seconds=elapsed, score=min(1, score), group=group))
+            batch.append((count, elapsed, frame))
+            # Publish the first sample promptly. Limit memory for high resolutions.
+            size = max(1, min(4, 10_000_000 // (frame.width * frame.height)))
+            if (sampled == 0 and not pending) or len(batch) >= size or elapsed - batch[0][1] >= 15:
+                pending.append(pool.submit(compare, batch))
+                batch = []
+            if pending and (len(pending) >= workers + 1 or pending[0].done()):
+                publish()
+        if batch:
+            pending.append(pool.submit(compare, batch))
+        while pending:
+            publish()
         if not count or (stream.frames and count < stream.frames) or (
                 duration and last + max(.25, 1.5 / float(stream.average_rate or 1)) < duration):
             raise InvalidMedia("Recording ended early or contained no readable video. Try another file.")
@@ -217,7 +267,7 @@ def routes(api):
                 update(status="processing", stage="Checking reference")
                 stat = path.stat()
                 encode = encoder(path, (stat.st_size, stat.st_mtime_ns))
-                result = analyze(folder, video, encode, info["threshold"], info["fpm"], update)
+                result = analyze(folder, video, encode, info["threshold"], info["fpm"], update, info["top_k"])
                 if info["review_only"] and result["outcome"] == "not_found":
                     result["outcome"] = "no_candidates"
                 update(status="completed", **result)
@@ -235,7 +285,8 @@ def routes(api):
 
     @router.post("", status_code=202)
     async def start(tasks: BackgroundTasks, query_image: UploadFile = File(...),
-                    video: UploadFile = File(...), fpm: int = Query(10), review_only: bool = Query(False)):
+                    video: UploadFile = File(...), fpm: int = Query(10), review_only: bool = Query(False),
+                    top_k: int = Query(25, ge=1, le=100)):
         if fpm not in (1, 5, 10, 15, 30, 60, 120):
             raise HTTPException(422, "Choose 1, 5, 10, 15, 30, 60 or 120 frames per minute.")
         path, threshold, pilot = config(allow_review=review_only)
@@ -248,7 +299,7 @@ def routes(api):
             await api.save_upload(query_image, folder / "reference", {".jpg", ".jpeg", ".png"}, api.MAX_IMAGE_BYTES)
             await api.save_upload(video, source, {".avi", ".mp4", ".mov", ".mkv", ".webm"}, api.MAX_VIDEO_BYTES)
             info = dict(id=folder.name, instance=instance, status="queued", filename=Path(video.filename.replace(chr(92), "/")).name,
-                        threshold=threshold, fpm=fpm, samples=0, review_only=review_only)
+                        threshold=threshold, fpm=fpm, top_k=top_k, samples=0, review_only=review_only)
             api.write_job(folder, info)
             tasks.add_task(run, folder, source, path, info.copy())
             return info
@@ -276,7 +327,9 @@ def routes(api):
     @router.get("/{job_id}/{name}")
     def media(job_id: str, name: str):
         folder, job = read(job_id)
-        if (job["status"] != "completed" or
+        if (job["status"] not in {"completed", "processing"} or
+                (name != "query.jpg" and name not in {item for row in job.get("frames", [])
+                 for item in (f"frame-{row['frame']}.png", f"crop-{row['frame']}.jpg")}) or
                 not re.fullmatch(r"query\.jpg|frame-\d+\.png|crop-\d+\.jpg", name)
                 or not (folder / name).is_file()):
             raise HTTPException(404, "Unavailable evidence.")

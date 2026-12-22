@@ -60,6 +60,29 @@ class AutomaticTests(unittest.TestCase):
         self.job = self.url + "/" + result.json()["id"]
         return self.client.get(self.job, headers=self.auth).json()
 
+    def test_three_hour_ranking(self):
+        video = self.root / "long.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=64x48:rate=1", "-t", "10800", "-c:v", "mpeg4", str(video)], check=True)
+        (self.root / "reference").write_bytes(self.image)
+        snapshots = []
+        def controlled(image, reference=False):
+            score = 1. if reference else image.getpixel((20, 20))[0] / 255
+            return [(np.array([score, (1 - score**2)**.5]), image)]
+        def progress(**fields):
+            snapshots.append(fields)
+            self.assertLessEqual(len(fields["frames"]), 3)
+            for item in fields["frames"]:
+                self.assertTrue((self.root / f"frame-{item['frame']}.png").exists())
+        result = automatic.analyze(self.root, video, controlled, 0., 1, progress, 3)
+        self.assertEqual(result["samples"], 180)
+        self.assertEqual(result["groups"], 1)
+        self.assertLess(snapshots[0]["samples"], 180)
+        self.assertEqual(snapshots[-1]["qualified"], 180)
+        scores = [row["score"] for row in result["frames"]]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        self.assertEqual(len(list(self.root.glob("frame-*.png"))), 3)
+
     def test_gallery(self):
         result = self.submit(self.clip(), [[1, 0]] * 3)
         self.assertEqual(result["outcome"], "review")
