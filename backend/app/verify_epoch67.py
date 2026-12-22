@@ -1,6 +1,7 @@
 """Use the entire previous pilot for development and separate pairs for testing."""
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -8,6 +9,11 @@ import numpy as np
 from scipy.io import loadmat
 
 from .calibration import ROOT, digest
+
+
+def is_distractor(name):
+    # The suffix is an image number, not an identity. The exporter labels these -100.
+    return re.fullmatch(r"distractors_[0-9]+[.]jpg", name, re.IGNORECASE) is not None
 
 
 def identity(name):
@@ -30,7 +36,10 @@ def unit(x):
 def develop(folder):
     def read(split):
         names = (folder / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
-        ids = np.array([identity(Path(n).name) for n in names])
+        ids = np.array([
+            -100 if split == "unmated_probe" and is_distractor(Path(n).name)
+            else identity(Path(n).name) for n in names
+        ])
         features = unit(np.load(folder / f"{split}_features.npy", allow_pickle=False))
         if len(ids) != len(features) or not names:
             raise ValueError("Pilot filenames and features disagree")
@@ -49,7 +58,7 @@ def develop(folder):
     cutoff = float(max(scores[~same].max(), (unmated @ refs.T).max())) + 1e-6
     if not 0 < cutoff <= 1 or not (scores[same] >= cutoff).any():
         raise ValueError("No usable development cutoff. Review training and pilot labels.")
-    return cutoff, set(labels) | set(known) | set(unknown)
+    return cutoff, set(labels) | set(known) | (set(unknown) - {-100})
 
 
 def pairs(folder, excluded):
@@ -62,6 +71,9 @@ def pairs(folder, excluded):
             a, b = (str(np.asarray(cell).item()).strip() for cell in row)
             if any(Path(n).name != n or "/" in n or chr(92) in n for n in (a, b)):
                 raise ValueError("Unexpected filename in verification data")
+            # Anonymous pairs cannot establish disjoint identities for verification.
+            if is_distractor(a) or is_distractor(b):
+                continue
             i, j = identity(a), identity(b)
             if (i == j) != (kind == "positive") or a == b:
                 raise ValueError("Pair labels inconsistent with filename identities")

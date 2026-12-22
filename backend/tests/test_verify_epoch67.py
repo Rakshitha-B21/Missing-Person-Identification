@@ -33,6 +33,23 @@ class PairTests(unittest.TestCase):
             vectors['6_2.jpg'] = vectors['5_1.jpg']
             self.assertEqual(evaluate(selected, vectors, threshold)['accepted_negative'], 1)
 
+    def test_anonymous_unmated_probe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for split in ("gallery", "mated_probe"):
+                (root / f"{split}_filenames.txt").write_text("1_cam1.jpg\n2_cam2.jpg")
+                np.save(root / f"{split}_features.npy", np.eye(2, 512))
+            (root / "unmated_probe_filenames.txt").write_text("distractors_10022.jpg\n3_cam1.jpg")
+            vectors = np.eye(4, 512)[2:]
+            vectors[0, :3] = [.6, .8, 0]
+            np.save(root / "unmated_probe_features.npy", vectors)
+            threshold, excluded = develop(root)
+            self.assertAlmostEqual(threshold, .800001)
+            self.assertEqual(excluded, {1, 2, 3})
+            (root / "gallery_filenames.txt").write_text("distractors_10022.jpg\n2_cam2.jpg")
+            with self.assertRaises(ValueError):
+                develop(root)
+
     def test_invalid_embeddings(self):
         with self.assertRaises(ValueError):
             unit(np.zeros((2, 512)))
