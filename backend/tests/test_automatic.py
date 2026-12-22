@@ -46,7 +46,7 @@ class AutomaticTests(unittest.TestCase):
                         "-t", "10", str(path)], check=True)
         return path.read_bytes()
 
-    def submit(self, video, values, photo=None):
+    def submit(self, video, values, photo=None, review=False):
         samples = iter(values)
 
         def fake(image, reference=False):
@@ -54,7 +54,7 @@ class AutomaticTests(unittest.TestCase):
             return [(np.array(vector), image)] if vector else []
 
         with patch.object(automatic, "encoder", return_value=fake):
-            result = self.client.post(self.url + "?fpm=15", headers=self.auth, files={
+            result = self.client.post(self.url + "?fpm=15" + ("&review_only=true" if review else ""), headers=self.auth, files={
                 "query_image": ("face.png", photo or self.image), "video": ("cam.mp4", video)})
         self.assertEqual(result.status_code, 202, result.text)
         self.job = self.url + "/" + result.json()["id"]
@@ -88,6 +88,20 @@ class AutomaticTests(unittest.TestCase):
         response = self.client.get(self.url + "/availability", headers=self.auth)
         self.assertEqual(response.status_code, 409)
         self.assertIn("failed the saved pilot", response.json()["detail"])
+
+    def test_review_only(self):
+        (self.root / "pilot-cutoff.json").unlink()
+        row = dict(cutoff=.5, genuine_accept_rate=.062, false_accept_rate=.00177)
+        (self.root / "sface-comparison.json").write_text(json.dumps({"epoch67": {"usable":False,"pilot_only":[row]}}))
+        self.assertTrue(self.client.get(self.url + "/availability", headers=self.auth).json()["review_only"])
+        clip = self.clip()
+        blocked = self.client.post(self.url, headers=self.auth, files={
+            "query_image": ("face.png", self.image), "video": ("cam.mp4", clip)})
+        self.assertEqual(blocked.status_code, 409)
+        self.assertEqual(self.submit(clip, [[0,1]]*3, review=True)["outcome"], "no_candidates")
+        result = self.submit(clip, [[1,0]]*3, review=True)
+        self.assertTrue(result["review_only"])
+        self.assertEqual(len(result["frames"]), 3)
 
     def test_wrong_checkpoint(self):
         self.weights.write_bytes(b"wrong checkpoint")

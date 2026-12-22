@@ -72,7 +72,9 @@ def encoder(checkpoint, signature):
                                            build_transform, extract_face_crop, embed_images)
     detect, _, crop, _, align = load_retinaface_functions()
     transform = build_transform()
-    model = load_model(checkpoint)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_model(checkpoint).to(device)
+    log.info("Automatic ResNet embedding device %s", device)
 
     def encode(image, reference=False):
         bgr = np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
@@ -90,7 +92,7 @@ def encoder(checkpoint, signature):
         rows = []
         for start in range(0, len(crops), 16):
             batch = crops[start:start + 16]
-            vectors = embed_images(model, torch.stack([transform(im) for im in batch])).cpu().numpy()
+            vectors = embed_images(model, torch.stack([transform(im) for im in batch]).to(device)).cpu().numpy()
             for vector, im in zip(vectors, batch):
                 norm = np.linalg.norm(vector)
                 if not np.isfinite(norm) or norm < 1e-8:
@@ -170,17 +172,34 @@ def routes(api):
     base = api.DATA_ROOT / "automatic"
     router = APIRouter(prefix="/api/automatic", dependencies=[Depends(api.require_admin)])
 
-    def config():
+    def config(allow_review=False):
         choice = os.environ.get("AUTOMATIC_MODEL", "epoch67")
         if choice not in {"epoch67", "metric", "contrastive"}:
             raise HTTPException(409, "AUTOMATIC_MODEL must be epoch67, metric or contrastive.")
         path = ROOT / "checkpoints" / f"resnet50_{choice}.pth"
-        return path, profile(api.DATA_ROOT, path)
+        try:
+            return path, profile(api.DATA_ROOT, path), None
+        except HTTPException as failure:
+            if not allow_review or choice != "epoch67" or not path.is_file():
+                raise
+            # Only use the saved diagnostic row for opt-in, unverified review.
+            try:
+                report = json.loads((api.DATA_ROOT / "sface-comparison.json").read_text(encoding="utf-8"))["epoch67"]
+                if report["usable"] is not False:
+                    raise failure
+                row = next(r for r in report["pilot_only"] if r["cutoff"] == .5)
+                if not (0 < row["genuine_accept_rate"] <= 1 and 0 <= row["false_accept_rate"] <= 1):
+                    raise failure
+            except (OSError, ValueError, TypeError, KeyError, StopIteration):
+                raise failure
+            return path, .5, row
 
     @router.get("/availability")
     def availability(response: Response):
         response.headers["Cache-Control"] = "no-store"
-        path, cutoff = config()
+        path, cutoff, pilot = config(allow_review=True)
+        if pilot is not None:
+            return {"threshold": cutoff, "review_only": True, "pilot": pilot}
         result = {"threshold": cutoff}
         summary = profile_file(api.DATA_ROOT, path)
         if summary.is_file():
@@ -199,6 +218,8 @@ def routes(api):
                 stat = path.stat()
                 encode = encoder(path, (stat.st_size, stat.st_mtime_ns))
                 result = analyze(folder, video, encode, info["threshold"], info["fpm"], update)
+                if info["review_only"] and result["outcome"] == "not_found":
+                    result["outcome"] = "no_candidates"
                 update(status="completed", **result)
         except Exception as exc:
             log.exception("Automatic job %s failed", folder.name)
@@ -214,10 +235,12 @@ def routes(api):
 
     @router.post("", status_code=202)
     async def start(tasks: BackgroundTasks, query_image: UploadFile = File(...),
-                    video: UploadFile = File(...), fpm: int = Query(10)):
+                    video: UploadFile = File(...), fpm: int = Query(10), review_only: bool = Query(False)):
         if fpm not in (1, 5, 10, 15, 30, 60, 120):
             raise HTTPException(422, "Choose 1, 5, 10, 15, 30, 60 or 120 frames per minute.")
-        path, threshold = config()
+        path, threshold, pilot = config(allow_review=review_only)
+        if review_only and pilot is None:
+            raise HTTPException(409, "Search configuration changed. Refresh before starting.")
         folder = base / uuid.uuid4().hex
         folder.mkdir(mode=0o700, parents=True)
         source = folder / "recording"
@@ -225,7 +248,7 @@ def routes(api):
             await api.save_upload(query_image, folder / "reference", {".jpg", ".jpeg", ".png"}, api.MAX_IMAGE_BYTES)
             await api.save_upload(video, source, {".avi", ".mp4", ".mov", ".mkv", ".webm"}, api.MAX_VIDEO_BYTES)
             info = dict(id=folder.name, instance=instance, status="queued", filename=Path(video.filename.replace(chr(92), "/")).name,
-                        threshold=threshold, fpm=fpm, samples=0)
+                        threshold=threshold, fpm=fpm, samples=0, review_only=review_only)
             api.write_job(folder, info)
             tasks.add_task(run, folder, source, path, info.copy())
             return info

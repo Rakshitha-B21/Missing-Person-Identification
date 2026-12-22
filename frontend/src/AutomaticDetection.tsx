@@ -4,7 +4,7 @@ import "./automatic.css";
 
 type Headers = {"X-Admin-Key":string};
 type Frame = {frame:number;seconds:number;score:number;group:number};
-type Job = {id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
+type Job = {review_only?:boolean;id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
   threshold:number;samples:number;seconds?:number;duration?:number;groups?:number;frames?:Frame[]};
 
 function stamp(seconds:number){
@@ -62,7 +62,7 @@ function LocalPreview({file}:{file:File}){
   }
   return <section className="panel">
     <h2>Local video preview</h2>
-    <p>Unverified footage · No upload or face matching. Pause or seek to inspect a frame.</p>
+    <p>This preview stays local. Starting a search uploads both files. Pause or seek to inspect a frame.</p>
     <video controls preload="auto" ref={ref} style={{width:"100%",maxHeight:360}}
       onLoadedData={()=>setReady(true)} onSeeking={()=>setReady(false)} onSeeked={()=>setReady(true)}
       onError={()=>{setReady(false);setError("Browser preview unavailable. Try a browser-compatible MP4 or WebM.")}}/>
@@ -78,6 +78,8 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
   const [preview,setPreview]=useState("");
   const [fpm,setFpm]=useState(60);
   const [recall,setRecall]=useState<number>();
+  const [pilot,setPilot]=useState<{genuine_accept_rate:number;false_accept_rate:number}>();
+  const [agreed,setAgreed]=useState(false);
   const [threshold,setThreshold]=useState<number>();
   const [attempt,retry]=useState(0);
   const [problem,setProblem]=useState("");
@@ -93,11 +95,11 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
   },[photo]);
   useEffect(()=>{
     let live=true;
-    setProblem("");setThreshold(undefined);
+    setProblem("");setThreshold(undefined);setPilot(undefined);setAgreed(false);
     fetch(endpoint+"/availability",{headers}).then(async r=>{
       const result=await r.json();
       if(!r.ok)throw Error(result.detail||"Check backend configuration.");
-      if(live){setThreshold(result.threshold);setRecall(result.recall)}
+      if(live){setThreshold(result.threshold);setRecall(result.recall);setPilot(result.review_only?result.pilot:undefined)}
     }).catch(e=>{if(live)setProblem(e.message)});
     return ()=>{live=false};
   },[attempt,headers,endpoint]);
@@ -117,11 +119,11 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
     check();return ()=>{live=false;window.clearTimeout(timer)};
   },[active,job?.id,poll,endpoint,headers]);
   async function start(){
-    if(!photo||!video||!threshold||active||sending)return;
+    if(!photo||!video||!threshold||(pilot&&!agreed)||active||sending)return;
     const body=new FormData();body.append("query_image",photo);body.append("video",video);
     setSending(true);setProblem("");setJob(undefined);setPage(0);confirmFrame(undefined);
     try{
-      const r=await fetch(endpoint+"?fpm="+fpm,{method:"POST",headers,body});
+      const r=await fetch(endpoint+"?fpm="+fpm+(pilot?"&review_only=true":""),{method:"POST",headers,body});
       const result=await r.json();
       if(!r.ok)throw Error(typeof result.detail==="string"?result.detail:"Check both files and retry.");
       setJob(result);
@@ -139,20 +141,26 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
         <label><Video/><b>CCTV video</b><small>{video?.name||"Select MP4, MOV, AVI, MKV or WebM"}</small>
           <input type="file" aria-label="CCTV video" disabled={active||sending} accept=".mp4,.mov,.avi,.mkv,.webm" onChange={e=>setVideo(e.target.files?.[0])}/></label>
       </div>
+      {pilot&&<div>
+        <h3>Unverified candidate review</h3>
+        <p>Epoch 67 failed calibration. At similarity 0.50 the pilot accepted {(pilot.genuine_accept_rate*100).toFixed(2)}% of same-person pairs and {(pilot.false_accept_rate*100).toFixed(3)}% of different-person pairs. It missed most genuine pairs. Unrelated faces can appear.</p>
+        <label><input type="checkbox" checked={agreed} disabled={!!active||sending} onChange={e=>setAgreed(e.target.checked)}/> I understand these frames cannot establish identity or absence.</label>
+      </div>}
       <div className="auto-row"><label>Frames per minute <select disabled={active||sending} value={fpm} onChange={e=>setFpm(Number(e.target.value))}>{[1,5,10,15,30,60,120].map(n=><option key={n}>{n}</option>)}</select></label>
-        <button className="primary" disabled={!photo||!video||active||sending||!threshold} onClick={start}><Search size={16}/>{sending?"Uploading…":"Start Search"}</button></div>
+        <button className="primary" disabled={!photo||!video||active||sending||!threshold||Boolean(pilot&&!agreed)} onClick={start}><Search size={16}/>{sending?"Uploading…":pilot?"Search for candidates":"Start Search"}</button></div>
       {problem&&<div className="auto-row"><span role="alert" className="error">{problem}</span>
         <button className="secondary" onClick={()=>active?recheck(poll+1):retry(attempt+1)}>{active?"Retry status":"Check configuration"}</button></div>}
       {threshold && recall!==undefined && <p role="status">The model detected {(recall*100).toFixed(2)}% of same-person comparisons in the offline check. CCTV results may differ. Use Manual Review to check for missed appearances.</p>}
       <p>{threshold?"Pilot cosine cutoff "+threshold.toFixed(5)+" · Review candidates manually. A score does not establish identity.":"Search is disabled until calibration passes. Select a CCTV video to preview it locally."}</p>
     </section>
-    {video&&!threshold&&<LocalPreview file={video}/>}
+    {video&&(!threshold||pilot)&&!active&&!job&&<LocalPreview file={video}/>}
     {active&&job&&<section className="panel" role="status"><b>{job.stage||"Queued"}</b>
       <progress max="100" value={percent}/>{job.samples} frames sampled {percent!==undefined&&" · "+percent+"% of timeline"}</section>}
     {job?.status==="failed"&&<section className="panel" role="alert"><h2>Processing error</h2><p>{job.error}</p></section>}
     {job?.status==="completed"&&<section className="panel">
       <div className="auto-summary"><Evidence url={url} headers={headers} name="query.jpg" alt="Reference"/>
-      <div><h2>{job.outcome==="review"?confirmed?"PERSON FOUND · Reviewer confirmed":"Potential match · Review required":job.outcome==="no_faces"?"No usable faces detected":"PERSON NOT FOUND"}</h2>
+      <div><h2>{job.outcome==="no_candidates"?"No candidate frames · Inconclusive":job.outcome==="review"?job.review_only?"Unverified candidate frames":confirmed?"PERSON FOUND · Reviewer confirmed":"Potential match · Review required":job.outcome==="no_faces"?"No usable faces detected":"PERSON NOT FOUND"}</h2>
+      {job.review_only&&<p>Review only. A person may have been missed. Neither identity nor absence is established.</p>}
       {job.outcome==="not_found"&&<p>The uploaded person was not detected in the selected CCTV video.</p>}
       {job.outcome==="no_faces"&&<p>Inconclusive. Try clearer footage.</p>}
       <p>{job.filename} · {job.samples} sampled frames · {frames.length} candidate frames · {job.groups} time groups</p>
@@ -162,7 +170,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
         <div className="auto-images"><Evidence url={url} name={"frame-"+f.frame+".png"} headers={headers} alt="Full frame"/>
         <Evidence url={url} name={"crop-"+f.frame+".jpg"} headers={headers} alt="Face crop"/></div>
         <b>{stamp(f.seconds)} · Frame {f.frame}</b><p>Group {f.group} · Cosine similarity {f.score.toFixed(4)}</p>
-        <button className="secondary" disabled={!!confirmed} onClick={()=>{if(window.confirm("Confirm this sighting based on independent human review? This decision lasts only for this session."))confirmFrame(f.frame)}}>{confirmed===f.frame?"Confirmed":"Confirm sighting"}</button>
+        {!job.review_only&&<button className="secondary" disabled={!!confirmed} onClick={()=>{if(window.confirm("Confirm this sighting based on independent human review? This decision lasts only for this session."))confirmFrame(f.frame)}}>{confirmed===f.frame?"Confirmed":"Confirm sighting"}</button>}
       </article>)}</div>
       {frames.length>12&&<div className="auto-row"><button className="secondary" disabled={!page} onClick={()=>setPage(page-1)}>Previous</button>
         {page+1} / {Math.ceil(frames.length/12)}<button className="secondary" disabled={(page+1)*12>=frames.length} onClick={()=>setPage(page+1)}>Next</button></div>}

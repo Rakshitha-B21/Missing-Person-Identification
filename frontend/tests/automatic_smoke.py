@@ -53,7 +53,8 @@ automatic.ROOT = main.DATA_ROOT
 file = main.DATA_ROOT / "checkpoints/resnet50_epoch67.pth"
 file.parent.mkdir(parents=True, exist_ok=True)
 file.write_bytes(b"test")
-automatic.profile = lambda *args: .85
+original = automatic.profile
+automatic.profile = lambda *args: original(*args) if (main.DATA_ROOT / "sface-comparison.json").exists() else .85
 automatic.encoder = lambda *args: lambda image, reference=False: [(np.array([1.,0.]), image)]
 uvicorn.run(main.app, host="127.0.0.1", port=8014)
 """
@@ -133,6 +134,22 @@ uvicorn.run(main.app, host="127.0.0.1", port=8014)
                 page.get_by_text("PERSON FOUND", exact=False).wait_for()
                 page.get_by_role("button", name="Manual review", exact=True).click()
                 assert page.get_by_role("textbox", name="Observation at", exact=False).input_value()=="Synthetic test pattern"
+                row = dict(cutoff=.5, genuine_accept_rate=.062, false_accept_rate=.00177)
+                (scratch / "backend-data/sface-comparison.json").write_text(json.dumps({
+                    "epoch67": {"usable": False, "pilot_only": [row]}}))
+                page.get_by_role("button", name="Sign out").click()
+                page.get_by_placeholder("Enter access key").fill(KEY)
+                page.get_by_role("button", name="Authenticate").click()
+                page.get_by_role("button", name="Automatic Missing Person Detection").click()
+                page.get_by_text("Unverified candidate review").wait_for()
+                page.get_by_label("Query image", exact=True).set_input_files(str(photo))
+                page.get_by_label("CCTV video", exact=True).set_input_files(str(clip))
+                search = page.get_by_role("button", name="Search for candidates")
+                assert search.is_disabled()
+                page.get_by_label("I understand these frames", exact=False).check()
+                search.click()
+                page.get_by_text("Unverified candidate frames").wait_for(timeout=12000)
+                assert page.get_by_role("button", name="Confirm sighting").count() == 0
                 browser.close()
             print("PASS: generated video, controlled embeddings, paging, download, confirmation, manual notes preserved")
         finally:
