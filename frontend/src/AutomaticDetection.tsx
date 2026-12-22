@@ -1,0 +1,130 @@
+import {useEffect, useState} from "react";
+import {Camera, Download, Search, Video} from "lucide-react";
+import "./automatic.css";
+
+type Headers = {"X-Admin-Key":string};
+type Frame = {frame:number;seconds:number;score:number;group:number};
+type Job = {id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
+  threshold:number;samples:number;seconds?:number;duration?:number;groups?:number;frames?:Frame[]};
+
+function stamp(seconds:number){
+  const ms = Math.round(seconds*1000);
+  return [Math.floor(ms/3600000),Math.floor(ms/60000)%60,Math.floor(ms/1000)%60]
+    .map(n=>String(n).padStart(2,"0")).join(":")+"."+String(ms%1000).padStart(3,"0");
+}
+
+function Evidence({url,headers,name,alt}:{url:string;headers:Headers;name:string;alt:string}){
+  const [image,setImage]=useState("");
+  const [failed,setFailed]=useState(false);
+  useEffect(()=>{
+    let object="",live=true;
+    const controller=new AbortController();
+    setImage("");setFailed(false);
+    fetch(url+"/"+name,{headers,signal:controller.signal}).then(r=>{
+      if(!r.ok) throw Error();
+      return r.blob();
+    }).then(blob=>{if(live){object=URL.createObjectURL(blob);setImage(object)}})
+      .catch(()=>{if(live)setFailed(true)});
+    return ()=>{live=false;controller.abort();if(object)URL.revokeObjectURL(object)};
+  },[url,headers,name]);
+  if(failed)return <span role="alert">Image unavailable</span>;
+  if(!image)return <span>Loading…</span>;
+  return <div><a aria-label={"View "+alt} href={image} target="_blank" rel="noreferrer"><img src={image} alt={alt}/></a>
+    <a className="auto-link" download={name} href={image}><Download size={14}/>{alt}</a></div>
+}
+
+export default function AutomaticDetection({api,headers}:{api:string;headers:Headers}){
+  const endpoint=api+"/api/automatic";
+  const [photo,setPhoto]=useState<File>();
+  const [video,setVideo]=useState<File>();
+  const [preview,setPreview]=useState("");
+  const [fpm,setFpm]=useState(60);
+  const [threshold,setThreshold]=useState<number>();
+  const [attempt,retry]=useState(0);
+  const [problem,setProblem]=useState("");
+  const [job,setJob]=useState<Job>();
+  const [sending,setSending]=useState(false);
+  const [page,setPage]=useState(0);
+  const [confirmed,confirmFrame]=useState<number>();
+  const [poll,recheck]=useState(0);
+  const active=job?.status==="processing"||job?.status==="queued";
+  useEffect(()=>{
+    const url=photo?URL.createObjectURL(photo):"";
+    setPreview(url);return ()=>{if(url)URL.revokeObjectURL(url)};
+  },[photo]);
+  useEffect(()=>{
+    let live=true;
+    setProblem("");setThreshold(undefined);
+    fetch(endpoint+"/availability",{headers}).then(async r=>{
+      const result=await r.json();
+      if(!r.ok)throw Error(result.detail||"Check backend configuration.");
+      if(live)setThreshold(result.threshold);
+    }).catch(e=>{if(live)setProblem(e.message)});
+    return ()=>{live=false};
+  },[attempt,headers,endpoint]);
+  useEffect(()=>{
+    if(!active||!job)return;
+    let live=true,timer=0;
+    async function check(){
+      try{
+        const response=await fetch(endpoint+"/"+job?.id,{headers});
+        if(!response.ok)throw Error();
+        const next:Job=await response.json();
+        if(!live)return;
+        setJob(next);setProblem("");
+        if(["processing","queued"].includes(next.status))timer=window.setTimeout(check,1200);
+      }catch{if(live)setProblem("Cannot reach the job. Check your server and retry status.")}
+    }
+    check();return ()=>{live=false;window.clearTimeout(timer)};
+  },[active,job?.id,poll,endpoint,headers]);
+  async function start(){
+    if(!photo||!video||!threshold||active||sending)return;
+    const body=new FormData();body.append("query_image",photo);body.append("video",video);
+    setSending(true);setProblem("");setJob(undefined);setPage(0);confirmFrame(undefined);
+    try{
+      const r=await fetch(endpoint+"?fpm="+fpm,{method:"POST",headers,body});
+      const result=await r.json();
+      if(!r.ok)throw Error(typeof result.detail==="string"?result.detail:"Check both files and retry.");
+      setJob(result);
+    }catch(e){setProblem(e instanceof Error?e.message:"Upload failed.")}
+    finally{setSending(false)}
+  }
+  const frames=job?.frames||[], url=endpoint+"/"+job?.id;
+  const percent=job?.duration?Math.min(99,Math.floor(100*(job.seconds||0)/job.duration)):undefined;
+  return <div className="auto-detect">
+    <section className="panel">
+      <div className="auto-inputs">
+        <label>{preview?<img className="auto-photo" alt="Reference preview" src={preview}/>:<Camera/>}
+          <b>Query image</b><small>{photo?.name||"Select a JPG or PNG with one clear face"}</small>
+          <input type="file" aria-label="Query image" disabled={active||sending} accept=".jpg,.jpeg,.png" onChange={e=>setPhoto(e.target.files?.[0])}/></label>
+        <label><Video/><b>CCTV video</b><small>{video?.name||"Select MP4, MOV, AVI, MKV or WebM"}</small>
+          <input type="file" aria-label="CCTV video" disabled={active||sending} accept=".mp4,.mov,.avi,.mkv,.webm" onChange={e=>setVideo(e.target.files?.[0])}/></label>
+      </div>
+      <div className="auto-row"><label>Frames per minute <select disabled={active||sending} value={fpm} onChange={e=>setFpm(Number(e.target.value))}>{[1,5,10,15,30,60,120].map(n=><option key={n}>{n}</option>)}</select></label>
+        <button className="primary" disabled={!photo||!video||active||sending||!threshold} onClick={start}><Search size={16}/>{sending?"Uploading…":"Start Search"}</button></div>
+      {problem&&<div className="auto-row"><span role="alert" className="error">{problem}</span>
+        <button className="secondary" onClick={()=>active?recheck(poll+1):retry(attempt+1)}>{active?"Retry status":"Check configuration"}</button></div>}
+      <p>{threshold?"Pilot cosine cutoff "+threshold.toFixed(5)+" · Review candidates manually. A score does not establish identity.":"The local calibration profile is required before upload."}</p>
+    </section>
+    {active&&job&&<section className="panel" role="status"><b>{job.stage||"Queued"}</b>
+      <progress max="100" value={percent}/>{job.samples} frames sampled {percent!==undefined&&" · "+percent+"% of timeline"}</section>}
+    {job?.status==="failed"&&<section className="panel" role="alert"><h2>Processing error</h2><p>{job.error}</p></section>}
+    {job?.status==="completed"&&<section className="panel">
+      <div className="auto-summary"><Evidence url={url} headers={headers} name="query.jpg" alt="Reference"/>
+      <div><h2>{job.outcome==="review"?confirmed?"PERSON FOUND · Reviewer confirmed":"Potential match · Review required":job.outcome==="no_faces"?"No usable faces detected":"PERSON NOT FOUND"}</h2>
+      {job.outcome==="not_found"&&<p>The uploaded person was not detected in the selected CCTV video.</p>}
+      {job.outcome==="no_faces"&&<p>Inconclusive. Try clearer footage.</p>}
+      <p>{job.filename} · {job.samples} sampled frames · {frames.length} candidate frames · {job.groups} time groups</p>
+      <p>Only sampled frames were checked. A missed appearance is possible.</p>
+      {confirmed&&<button className="secondary" onClick={()=>confirmFrame(undefined)}>Undo confirmation for frame {confirmed}</button>}</div></div>
+      <div className="auto-gallery">{frames.slice(page*12,page*12+12).map(f=><article key={f.frame}>
+        <div className="auto-images"><Evidence url={url} name={"frame-"+f.frame+".png"} headers={headers} alt="Full frame"/>
+        <Evidence url={url} name={"crop-"+f.frame+".jpg"} headers={headers} alt="Face crop"/></div>
+        <b>{stamp(f.seconds)} · Frame {f.frame}</b><p>Group {f.group} · Cosine similarity {f.score.toFixed(4)}</p>
+        <button className="secondary" disabled={!!confirmed} onClick={()=>{if(window.confirm("Confirm this sighting based on independent human review? This decision lasts only for this session."))confirmFrame(f.frame)}}>{confirmed===f.frame?"Confirmed":"Confirm sighting"}</button>
+      </article>)}</div>
+      {frames.length>12&&<div className="auto-row"><button className="secondary" disabled={!page} onClick={()=>setPage(page-1)}>Previous</button>
+        {page+1} / {Math.ceil(frames.length/12)}<button className="secondary" disabled={(page+1)*12>=frames.length} onClick={()=>setPage(page+1)}>Next</button></div>}
+    </section>}
+  </div>
+}

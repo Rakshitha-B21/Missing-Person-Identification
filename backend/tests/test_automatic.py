@@ -1,0 +1,96 @@
+"""Decoder and authenticated API integration tests with controlled embeddings."""
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from backend.app import automatic, calibration, main
+
+
+class AutomaticTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        for mock in (patch.object(main, "DATA_ROOT", root), patch.object(automatic, "ROOT", root),
+                     patch.dict(os.environ, ADMIN_API_KEY="local-test")):
+            mock.start()
+            self.addCleanup(mock.stop)
+        app = FastAPI()
+        app.include_router(automatic.routes(main))
+        self.client = TestClient(app)
+        self.auth = {"X-Admin-Key": "local-test"}
+        self.url = "/api/automatic"
+        self.weights = root / "checkpoints/resnet50_epoch67.pth"
+        self.weights.parent.mkdir()
+        self.weights.write_bytes(b"fixture")
+        self.root = root
+        (root / "pilot-cutoff.json").write_text(json.dumps(dict(
+            threshold=.9, sha256=calibration.digest(self.weights), accepted_negative=0, accepted_genuine=5)))
+        buf = io.BytesIO()
+        Image.new("RGB", (70, 70)).save(buf, format="PNG")
+        self.image = buf.getvalue()
+
+    def clip(self):
+        path = self.root / "test.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=5",
+                        "-t", "10", str(path)], check=True)
+        return path.read_bytes()
+
+    def submit(self, video, values, photo=None):
+        samples = iter(values)
+
+        def fake(image, reference=False):
+            vector = [1., 0.] if reference else next(samples)
+            return [(np.array(vector), image)] if vector else []
+
+        with patch.object(automatic, "encoder", return_value=fake):
+            result = self.client.post(self.url + "?fpm=15", headers=self.auth, files={
+                "query_image": ("face.png", photo or self.image), "video": ("cam.mp4", video)})
+        self.assertEqual(result.status_code, 202, result.text)
+        self.job = self.url + "/" + result.json()["id"]
+        return self.client.get(self.job, headers=self.auth).json()
+
+    def test_gallery(self):
+        result = self.submit(self.clip(), [[1, 0]] * 3)
+        self.assertEqual(result["outcome"], "review")
+        self.assertEqual([x["seconds"] for x in result["frames"]], [0, 4, 8])
+        self.assertEqual(result["groups"], 1)
+        for name in ["query.jpg", "frame-21.png", "crop-21.jpg"]:
+            url = self.job + "/" + name
+            self.assertEqual(self.client.get(url).status_code, 401)
+            self.assertEqual(self.client.get(url, headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.get(self.job + "/job.json", headers=self.auth).status_code, 404)
+
+    def test_distinct_outcomes(self):
+        clip = self.clip()
+        result = self.submit(clip, [[0, 1]] * 3)
+        self.assertEqual(result["outcome"], "not_found")
+        self.assertEqual(result["frames"], [])
+        self.assertEqual(self.submit(clip, [None] * 3)["outcome"], "no_faces")
+        self.assertEqual(self.submit(clip, [[1, 0], None, [1, 0]])["groups"], 2)
+        for bad in [self.submit(b"invalid", []), self.submit(clip, [], b"invalid")]:
+            self.assertEqual(bad["status"], "failed")
+            self.assertNotIn("outcome", bad)
+
+    def test_wrong_checkpoint(self):
+        self.weights.write_bytes(b"wrong checkpoint")
+        self.assertEqual(self.client.get(self.url + "/availability", headers=self.auth).status_code, 409)
+
+    def test_pilot(self):
+        for split in ["gallery", "mated_probe"]:
+            np.save(self.root / (split + "_ids.npy"), np.arange(20))
+            np.save(self.root / (split + "_features.npy"), np.eye(20, 512))
+        np.save(self.root / "unmated_probe_features.npy", np.ones((100, 512)))
+        report = calibration.calibrate(self.root)
+        self.assertEqual(report["accepted_negative"], 0)
+        self.assertEqual(report["accepted_genuine"], 10)

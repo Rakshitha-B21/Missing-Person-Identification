@@ -634,3 +634,10 @@ def get_job(job_id: str, response: Response) -> dict[str, Any]:
         for chunk in record.get("chunks", [])
     ]
     return public
+
+# Keep new search dependencies off the manual-review startup path.
+if __package__:
+    from .automatic import routes as automatic_routes
+else:
+    from backend.app.automatic import routes as automatic_routes
+app.include_router(automatic_routes(sys.modules[__name__]))
