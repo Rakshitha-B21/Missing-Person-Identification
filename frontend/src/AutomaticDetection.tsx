@@ -4,7 +4,7 @@ import "./automatic.css";
 
 type Headers = {"X-Admin-Key":string};
 type Frame = {frame:number;seconds:number;score:number;group:number};
-type Job = {chunks?:number;qualified?:number;usable?:number;top_k?:number;review_only?:boolean;id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
+type Job = {quick?:boolean;runtime?:number;setup_seconds?:number;chunks?:number;qualified?:number;usable?:number;top_k?:number;review_only?:boolean;id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
   threshold:number;samples:number;seconds?:number;duration?:number;groups?:number;frames?:Frame[]};
 
 function stamp(seconds:number){
@@ -85,6 +85,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
   const [problem,setProblem]=useState("");
   const [job,setJob]=useState<Job>();
   const [sending,setSending]=useState(false);
+  const [quick,setQuick]=useState(false);
   const [limit,setLimit]=useState(25);
   const [page,setPage]=useState(0);
   const [confirmed,confirmFrame]=useState<number>();
@@ -114,7 +115,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
         const next:Job=await response.json();
         if(!live)return;
         setJob(next);setProblem("");
-        if(["processing","queued"].includes(next.status))timer=window.setTimeout(check,1200);
+        if(["processing","queued"].includes(next.status))timer=window.setTimeout(check,job?.samples?850:400);
       }catch{if(live)setProblem("Cannot reach the job. Check your server and retry status.")}
     }
     check();return ()=>{live=false;window.clearTimeout(timer)};
@@ -124,7 +125,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
     const body=new FormData();body.append("query_image",photo);body.append("video",video);
     setSending(true);setProblem("");setJob(undefined);setPage(0);confirmFrame(undefined);
     try{
-      const r=await fetch(endpoint+"?fpm="+fpm+"&top_k="+limit+(pilot?"&review_only=true":""),{method:"POST",headers,body});
+      const r=await fetch(endpoint+"?fpm="+fpm+"&top_k="+limit+(pilot?"&review_only=true&quick="+quick:""),{method:"POST",headers,body});
       const result=await r.json();
       if(!r.ok)throw Error(typeof result.detail==="string"?result.detail:"Check both files and retry.");
       setJob(result);
@@ -144,7 +145,9 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
       </div>
       {pilot&&<div>
         <h3>Unverified candidate review</h3>
-        <p>Epoch 67 failed calibration. At similarity 0.50 the pilot accepted {(pilot.genuine_accept_rate*100).toFixed(2)}% of same-person pairs and {(pilot.false_accept_rate*100).toFixed(3)}% of different-person pairs. It missed most genuine pairs. Unrelated faces can appear.</p>
+        <label><input type="checkbox" checked={quick} disabled={!!active||sending} onChange={e=>setQuick(e.target.checked)}/> Fast scan · YuNet</label>
+        <p>Fast scan uses a smaller image for detection and keeps original frames for review. It can miss small faces. Turn it off for RetinaFace. The first fast scan downloads a 233 KB model.</p>
+        <p>Epoch 67 failed calibration. Fast scan has not been validated. At similarity 0.50 the pilot accepted {(pilot.genuine_accept_rate*100).toFixed(2)}% of same-person pairs and {(pilot.false_accept_rate*100).toFixed(3)}% of different-person pairs. It missed most genuine pairs. Unrelated faces can appear.</p>
         <label><input type="checkbox" checked={agreed} disabled={!!active||sending} onChange={e=>setAgreed(e.target.checked)}/> I understand these frames cannot establish identity or absence.</label>
       </div>}
       <div className="auto-row"><label>Frames per minute <select disabled={active||sending} value={fpm} onChange={e=>setFpm(Number(e.target.value))}>{[1,5,10,15,30,60,120].map(n=><option key={n}>{n}</option>)}</select></label>
@@ -157,7 +160,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
     </section>
     {video&&(!threshold||pilot)&&!active&&!job&&<LocalPreview file={video}/>}
     {active&&job&&<section className="panel" role="status"><b>{job.stage||"Queued"}</b>
-      <progress max="100" value={percent}/>{job.chunks||0} chunks · {job.samples} frames sampled {percent!==undefined&&" · "+percent+"% of timeline"}</section>}
+      <progress max="100" value={percent}/>{job.runtime??0}s · {job.chunks||0} chunks · {job.samples} frames sampled {percent!==undefined&&" · "+percent+"% of timeline"}</section>}
     {job?.status==="failed"&&<section className="panel" role="alert"><h2>Processing error</h2><p>{job.error}</p></section>}
     {job&&(job.status==="completed"||(active&&frames.length>0))&&<section className="panel">
       <div className="auto-summary"><Evidence url={url} headers={headers} name="query.jpg" alt="Reference"/>
@@ -165,6 +168,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
       {job.review_only&&<p>Review only. A person may have been missed. Neither identity nor absence is established.</p>}
       {job.outcome==="not_found"&&<p>The uploaded person was not detected in the selected CCTV video.</p>}
       {job.outcome==="no_faces"&&<p>Inconclusive. Try clearer footage.</p>}
+      <p>{job.quick?"YuNet fast scan":"RetinaFace"} · {job.runtime}s on server (setup {job.setup_seconds}s)</p>
       <p>{job.filename} · {job.samples} sampled frames · {job.usable||0} usable face detections · Showing {frames.length} of {job.qualified??frames.length} qualifying frames by similarity · {job.groups} time groups</p>
       <p>Only sampled frames were checked. A missed appearance is possible.</p>
       {confirmed&&<button className="secondary" onClick={()=>confirmFrame(undefined)}>Undo confirmation for frame {confirmed}</button>}</div></div>

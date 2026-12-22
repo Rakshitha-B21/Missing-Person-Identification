@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import math
+import time
 import os
 import re
 import shutil
@@ -64,7 +65,7 @@ def profile(base, checkpoint):
 
 
 @lru_cache(maxsize=1)
-def encoder(checkpoint, signature):
+def encoder(checkpoint, signature, quick_base=None):
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     import torch
@@ -72,7 +73,16 @@ def encoder(checkpoint, signature):
     from PIL import Image
     from run_missing_person_search import (load_model, load_retinaface_functions,
                                            build_transform, extract_face_crop, embed_images)
-    detect, _, crop, _, align = load_retinaface_functions()
+    if quick_base is None:
+        detect, _, crop, _, align = load_retinaface_functions()
+    else:
+        from RetinaFace.src.aligner import align_face as align
+        from RetinaFace.src.cropper import crop_face as crop
+        from .quick_detector import build_detector
+        try:
+            detect = build_detector(quick_base)
+        except (OSError, ValueError, AttributeError) as exc:
+            raise InvalidMedia("Fast scan could not load YuNet. Check your connection or turn off Fast scan.") from exc
     transform = build_transform()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = load_model(checkpoint).to(device)
@@ -179,6 +189,8 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=25):
         if not source.streams.video:
             raise InvalidMedia("No video stream. Select another recording.")
         stream = source.streams.video[0]
+        stream.codec_context.thread_count = 3
+        stream.codec_context.thread_type = "AUTO"
         stream.codec_context.options = {"err_detect": "explode"}
         duration = float(stream.duration * stream.time_base) if stream.duration else None
         start = last = None
@@ -259,14 +271,18 @@ def routes(api):
         return result
 
     def run(folder, video, path, info):
+        started = time.monotonic()
         def update(**fields):
+            fields["runtime"] = round(time.monotonic() - started, 2)
             info.update(fields)
             api.write_job(folder, info)
         try:
             with worker:
-                update(status="processing", stage="Checking reference")
+                update(status="processing", stage="Loading detector and ResNet")
                 stat = path.stat()
-                encode = encoder(path, (stat.st_size, stat.st_mtime_ns))
+                encode = encoder(path, (stat.st_size, stat.st_mtime_ns),
+                                 api.DATA_ROOT if info["quick"] else None)
+                update(stage="Checking reference", setup_seconds=round(time.monotonic()-started, 2))
                 result = analyze(folder, video, encode, info["threshold"], info["fpm"], update, info["top_k"])
                 if info["review_only"] and result["outcome"] == "not_found":
                     result["outcome"] = "no_candidates"
@@ -286,7 +302,9 @@ def routes(api):
     @router.post("", status_code=202)
     async def start(tasks: BackgroundTasks, query_image: UploadFile = File(...),
                     video: UploadFile = File(...), fpm: int = Query(10), review_only: bool = Query(False),
-                    top_k: int = Query(25, ge=1, le=100)):
+                    top_k: int = Query(25, ge=1, le=100), quick: bool = Query(False)):
+        if quick and not review_only:
+            raise HTTPException(422, "Fast scan requires unverified candidate review.")
         if fpm not in (1, 5, 10, 15, 30, 60, 120):
             raise HTTPException(422, "Choose 1, 5, 10, 15, 30, 60 or 120 frames per minute.")
         path, threshold, pilot = config(allow_review=review_only)
@@ -299,7 +317,7 @@ def routes(api):
             await api.save_upload(query_image, folder / "reference", {".jpg", ".jpeg", ".png"}, api.MAX_IMAGE_BYTES)
             await api.save_upload(video, source, {".avi", ".mp4", ".mov", ".mkv", ".webm"}, api.MAX_VIDEO_BYTES)
             info = dict(id=folder.name, instance=instance, status="queued", filename=Path(video.filename.replace(chr(92), "/")).name,
-                        threshold=threshold, fpm=fpm, top_k=top_k, samples=0, review_only=review_only)
+                        threshold=threshold, fpm=fpm, quick=quick, top_k=top_k, samples=0, review_only=review_only)
             api.write_job(folder, info)
             tasks.add_task(run, folder, source, path, info.copy())
             return info
