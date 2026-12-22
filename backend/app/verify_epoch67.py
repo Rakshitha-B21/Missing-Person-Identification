@@ -23,9 +23,9 @@ def identity(name):
     return int(prefix)
 
 
-def unit(x):
+def unit(x, dimensions=512):
     x = np.asarray(x, dtype=np.float64)
-    if x.ndim != 2 or x.shape[1] != 512 or not np.isfinite(x).all():
+    if x.ndim != 2 or x.shape[1] != dimensions or not np.isfinite(x).all():
         raise ValueError("Invalid feature matrix")
     lengths = np.linalg.norm(x, axis=1, keepdims=True)
     if (lengths < 1e-8).any():
@@ -46,14 +46,14 @@ def compare_rates(pos, neg):
     return rows
 
 
-def develop(folder, report=None):
+def develop(folder, report=None, *, dimensions=512):
     def read(split):
         names = (folder / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
         ids = np.array([
             -100 if split == "unmated_probe" and is_distractor(Path(n).name)
             else identity(Path(n).name) for n in names
         ])
-        features = unit(np.load(folder / f"{split}_features.npy", allow_pickle=False))
+        features = unit(np.load(folder / f"{split}_features.npy", allow_pickle=False), dimensions)
         if len(ids) != len(features) or not names:
             raise ValueError("Pilot filenames and features disagree")
         return ids, features
