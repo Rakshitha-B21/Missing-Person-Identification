@@ -33,7 +33,7 @@ def unit(x):
     return x / lengths
 
 
-def develop(folder):
+def develop(folder, report=None):
     def read(split):
         names = (folder / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
         ids = np.array([
@@ -55,8 +55,17 @@ def develop(folder):
     refs = gallery[first]
     scores = mated @ refs.T
     same = known[:, None] == ids[None, :]
-    cutoff = float(max(scores[~same].max(), (unmated @ refs.T).max())) + 1e-6
-    if not 0 < cutoff <= 1 or not (scores[same] >= cutoff).any():
+    pos = scores[same]
+    neg = np.concatenate([scores[~same], (unmated @ refs.T).ravel()])
+    cutoff = float(neg.max()) + 1e-6
+    usable = bool(0 < cutoff <= 1 and (pos >= cutoff).any())
+    if report is not None:
+        report.update(max_genuine=float(pos.max()), max_impostor=float(neg.max()),
+                      genuine_count=len(pos), impostor_count=len(neg), usable=usable,
+                      pilot_only=[dict(cutoff=t, genuine_accept_rate=float((pos >= t).mean()),
+                                       false_accept_rate=float((neg >= t).mean()))
+                                  for t in (.3, .5, .7, .8, cutoff)])
+    elif not usable:
         raise ValueError("No usable development cutoff. Review training and pilot labels.")
     return cutoff, set(labels) | set(known) | (set(unknown) - {-100})
 
@@ -109,15 +118,36 @@ def main(candidate=False):
     checkpoint = ROOT / "checkpoints/resnet50_epoch67.pth"
     folder = ROOT / "dataset/QMUL-SurvFace/Face_Verification_Test_Set"
     if candidate:
-        from tempfile import TemporaryDirectory
         from unittest.mock import patch
         checkpoint = ROOT / "checkpoints/resnet50_metric.pth"
         before = digest(checkpoint)
-        with TemporaryDirectory() as temp:
-            output = Path(temp) / "metric-pilot"
+        output = base / "metric-pilot-v1" / before
+        if not output.exists():
             with patch.object(ev, "OUTPUT", output), patch.object(ev, "CHECKPOINT", checkpoint):
                 ev.run_extraction(8, ev.DEFAULT_UNMATED_LIMIT, 42)
-            cutoff, excluded = develop(output)
+        else:
+            print("Reusing saved candidate features", flush=True)
+        comparison = {"metric": {}}
+        cutoff, excluded = develop(output, comparison["metric"])
+        splits = ("gallery", "mated_probe", "unmated_probe")
+        if all((ev.OUTPUT / f"{split}_filenames.txt").is_file() and
+               (ev.OUTPUT / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
+               == (output / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
+               for split in splits):
+            comparison["epoch67_saved_pilot"] = {}
+            develop(ev.OUTPUT, comparison["epoch67_saved_pilot"])
+        else:
+            print("Original pilot missing or different image ordering. Skipping comparison.")
+        report_path = base / "pilot-comparison.json"
+        report_path.write_text(json.dumps(comparison, indent=2), encoding="utf-8")
+        print("Pilot diagnostics only:", report_path)
+        for label, stats in comparison.items():
+            print(label, "max genuine", stats["max_genuine"], "max impostor", stats["max_impostor"])
+            for row in stats["pilot_only"]:
+                print(f"  cutoff {row['cutoff']:.6f} genuine {row['genuine_accept_rate']:.3%} false {row['false_accept_rate']:.5%}")
+        if not comparison["metric"]["usable"]:
+            target.unlink(missing_ok=True)
+            raise SystemExit("No usable candidate cutoff. Features saved. Automatic candidate search remains disabled.")
         if digest(checkpoint) != before:
             raise RuntimeError("Candidate changed during pilot")
     else:
