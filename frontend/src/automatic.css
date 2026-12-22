@@ -17,3 +17,11 @@
 .auto-images{display:grid;grid-template-columns:2fr 1fr;gap:8px;margin-bottom:15px}
 .auto-images img{height:120px;aspect-ratio:auto}
 .auto-link{display:inline-flex;align-items:center;gap:5px;color:#ddd;font-size:11px;margin-top:8px}
+
+.auto-options{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));margin-top:18px}
+.auto-options label{padding:12px;border:1px solid #333;border-radius:5px;cursor:pointer}
+.auto-options small{display:block;margin:4px 0 0 24px}
+.auto-report{margin:10px 0;color:#ccc;font-size:12px;overflow-wrap:anywhere}
+.auto-report summary{cursor:pointer}
+.auto-summary>div:last-child{min-width:0;flex:1 1 280px}
+.auto-gallery .auto-badge{color:#e4c68f;display:block;margin-bottom:10px}

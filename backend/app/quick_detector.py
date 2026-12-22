@@ -28,7 +28,7 @@ def weights(base):
     return target
 
 
-def build_detector(base):
+def build_detector(base, max_side=640):
     import cv2
     path = str(weights(base))
     # Bound nested OpenCV parallelism while two chunk workers run.
@@ -38,7 +38,7 @@ def build_detector(base):
 
     def detect(bgr, threshold):
         h, w = bgr.shape[:2]
-        scale = min(1., 640 / max(h, w))
+        scale = min(1., max_side / max(h, w))
         width, height = max(1, round(w*scale)), max(1, round(h*scale))
         small = cv2.resize(bgr, (width, height)) if scale < 1 else bgr
         if not hasattr(local, "model"):

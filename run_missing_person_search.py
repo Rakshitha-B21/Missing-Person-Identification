@@ -263,9 +263,11 @@ def add_matches(
                 heapq.heapreplace(top_matches, candidate)
 
 
-def load_model(checkpoint_path: Path) -> ResNet50:
+def load_model(checkpoint_path: Path, *, expected_epoch: int | None = None) -> ResNet50:
     checkpoint = load_checkpoint(checkpoint_path)
     validate_checkpoint_architecture(checkpoint)
+    if expected_epoch is not None and checkpoint.get("epoch") != expected_epoch:
+        raise ValueError(f"Expected epoch {expected_epoch}, received {checkpoint.get('epoch')}.")
     identity_to_label = validate_identity_mapping(
         checkpoint.get("identity_to_label")
     )

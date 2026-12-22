@@ -1,14 +1,10 @@
 """Authenticated single-recording review jobs. Heavy dependencies load on demand."""
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
-import math
 import time
 import os
 import re
 import shutil
-import sys
 import threading
 import uuid
 from functools import lru_cache
@@ -17,14 +13,12 @@ from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
 from .calibration import ROOT, digest
+from .face_pipeline import InvalidMedia, Observations, cosine, encoder
+from .recording import batches
 
 log = logging.getLogger("uvicorn.error")
 worker = threading.Lock()
 instance = uuid.uuid4().hex
-
-
-class InvalidMedia(Exception):
-    pass
 
 
 @lru_cache(maxsize=1)
@@ -64,170 +58,116 @@ def profile(base, checkpoint):
     raise HTTPException(409, "Epoch 67 requires a passing calibration profile. For a new pilot run python -m backend.app.verify_epoch67.")
 
 
-@lru_cache(maxsize=1)
-def encoder(checkpoint, signature, quick_base=None):
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    import torch
-    import numpy as np
-    from PIL import Image
-    from run_missing_person_search import (load_model, load_retinaface_functions,
-                                           build_transform, extract_face_crop, embed_images)
-    if quick_base is None:
-        detect, _, crop, _, align = load_retinaface_functions()
-    else:
-        from RetinaFace.src.aligner import align_face as align
-        from RetinaFace.src.cropper import crop_face as crop
-        from .quick_detector import build_detector
-        try:
-            detect = build_detector(quick_base)
-        except (OSError, ValueError, AttributeError) as exc:
-            raise InvalidMedia("Fast scan could not load YuNet. Check your connection or turn off Fast scan.") from exc
-    transform = build_transform()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_model(checkpoint).to(device)
-    log.info("Automatic ResNet embedding device %s", device)
-
-    def encode(image, reference=False):
-        bgr = np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
-        faces = detect(bgr, 0.8)
-        if reference and len(faces) != 1:
-            raise InvalidMedia("Choose a reference with exactly one clear face.")
-        crops = []
-        for face in faces:
-            x, y, right, bottom = face.bounding_box
-            if min(right - x, bottom - y) < 32:
-                continue
-            aligned = extract_face_crop(bgr, face, crop, align, .30, .30)
-            if aligned is not None:
-                crops.append(Image.fromarray(aligned[:, :, ::-1].copy()))
-        rows = []
-        for start in range(0, len(crops), 16):
-            batch = crops[start:start + 16]
-            vectors = embed_images(model, torch.stack([transform(im) for im in batch]).to(device)).cpu().numpy()
-            for vector, im in zip(vectors, batch):
-                norm = np.linalg.norm(vector)
-                if not np.isfinite(norm) or norm < 1e-8:
-                    raise InvalidMedia("Invalid model output. Check checkpoint compatibility.")
-                rows.append((vector / norm, im))
-        return rows
-    return encode
-
-
-def analyze(directory, video, encode, threshold, fpm, update, top_k=25):
-    import av
+def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive=False, diagnostics=False, exhaustive=False):
     from PIL import Image, ImageOps
     try:
         with Image.open(directory / "reference") as raw:
-            if raw.format not in ("JPEG", "PNG") or raw.width * raw.height > 24000000:
-                raise InvalidMedia("Please use a JPG or PNG under 24 megapixels.")
+            if raw.format not in ("JPEG", "PNG", "WEBP") or raw.width * raw.height > 24000000:
+                raise InvalidMedia("Please use a JPG, PNG or WebP under 24 megapixels.")
             image = ImageOps.exif_transpose(raw).convert("RGB")
     except (OSError, Image.DecompressionBombError) as exc:
-        raise InvalidMedia("Invalid reference. Choose a readable JPG or PNG.") from exc
+        raise InvalidMedia("Invalid reference. Choose a readable JPG, PNG or WebP.") from exc
     query = encode(image, True)
     if len(query) != 1:
         raise InvalidMedia("No usable reference face. Choose a closer, clearer photograph.")
     ref = query[0][0]
     image.save(directory / "query.jpg", quality=95)
+    reference = query[0][2] if len(query[0]) > 2 else {}
     records = []
-    sampled = usable = group = 0
-    previous = None
-    step = 60 / fpm
-    chunks = qualified = 0
-    pending = deque()
-    workers = max(1, min(2, int(os.getenv("CCTV_CHUNK_WORKERS", "2"))))
-    # Only sample frames are queued. Decode once to preserve variable-rate timestamps.
-    def compare(batch):
-        results = []
-        for number, seconds, frame in batch:
-            rgb = frame.to_image()
-            rows = encode(rgb)
+    counters = dict(samples=0, detected=0, rejected=0, usable=0, limited=0,
+                    qualified=0, chunks=0, extra_samples=0)
+    best_score = None
+
+    def compare(batch, extra):
+        images = [frame.to_image() for _, _, frame in batch]
+        if hasattr(encode, "batch"):
+            groups = encode.batch(images, detail=extra)
+        else:
+            groups = []
+            for image in images:
+                rows = encode(image)
+                groups.append(Observations(rows, len(rows), 0))
+        result = []
+        for (number, seconds, _), rgb, group in zip(batch, images, groups):
+            faces = []
             best = None
-            for vector, face in rows:
-                score = float(ref @ vector)
-                if not math.isfinite(score):
-                    raise InvalidMedia("Invalid score. Check the model.")
-                if score >= threshold and (best is None or score > best[0]):
-                    best = (min(1, score), face, rgb)
-            results.append((number, seconds, len(rows), best))
-        return results
+            for row in group.rows:
+                vector, face = row[:2]
+                quality = row[2] if len(row) > 2 else {}
+                score = cosine(ref, vector)
+                limited = bool(quality.get("limited") or reference.get("limited"))
+                item = dict(quality, score=score, limited=limited,
+                            qualifies=not limited and score >= threshold)
+                faces.append(item)
+                if best is None or priority(item) > priority(best[0]):
+                    best = (item, face, rgb)
+            trace = dict(frame=number, seconds=seconds, detected=group.detected,
+                         rejected=group.rejected, extra=extra, faces=faces)
+            result.append((trace, best))
+        return result
 
-    def publish():
-        nonlocal sampled, usable, group, previous, chunks, qualified
-        # Merge in timeline order so groups span chunk boundaries.
-        retired = []
-        for number, seconds, faces, best in pending.popleft().result():
-            sampled += 1
-            usable += faces
-            if best is None:
-                continue
-            qualified += 1
-            if previous is None or seconds - previous > step * 1.5:
-                group += 1
-            previous = seconds
-            score, crop, rgb = best
-            if len(records) == top_k and score <= records[-1]["score"]:
-                continue
-            rgb.save(directory / f"frame-{number}.png", compress_level=2)
-            crop.save(directory / f"crop-{number}.jpg", quality=95)
-            records.append(dict(frame=number, seconds=seconds, score=score, group=group))
-            records.sort(key=lambda row: (-row["score"], row["frame"]))
-            if len(records) > top_k:
-                retired.append(records.pop()["frame"])
-        chunks += 1
-        update(stage="Ranking sampled frames", samples=sampled, seconds=seconds,
-               duration=duration, usable=usable, chunks=chunks, frames=records.copy(),
-               groups=group, qualified=qualified)
-        for number in retired:
-            for name in (f"frame-{number}.png", f"crop-{number}.jpg"):
-                try:
-                    (directory / name).unlink(missing_ok=True)
-                except PermissionError:
-                    log.warning("Frame still open during ranking: %s", name)
+    def priority(item):
+        # Keep qualifying results first. Never boost a raw cosine score.
+        return item["qualifies"], item["score"]
 
-    with ThreadPoolExecutor(max_workers=workers) as pool, av.open(str(video), options={"protocol_whitelist": "file", "format_whitelist": "mov,avi,matroska,webm"}) as source:
-        if not source.streams.video:
-            raise InvalidMedia("No video stream. Select another recording.")
-        stream = source.streams.video[0]
-        stream.codec_context.thread_count = 3
-        stream.codec_context.thread_type = "AUTO"
-        stream.codec_context.options = {"err_detect": "explode"}
-        duration = float(stream.duration * stream.time_base) if stream.duration else None
-        start = last = None
-        next_sample = 0
-        count = 0
-        batch = []
-        for count, frame in enumerate(source.decode(stream), 1):
-            if frame.is_corrupt or frame.time is None or not math.isfinite(frame.time):
-                raise InvalidMedia("Corrupt video or missing timestamps. Re-export the recording.")
-            if start is None:
-                start = frame.time
-            elapsed = frame.time - start
-            if last is not None and elapsed < last:
-                raise InvalidMedia("Recording timestamps are out of order.")
-            last = elapsed
-            if pending and pending[0].done():
-                publish()
-            if elapsed + 1e-6 < next_sample:
-                continue
-            next_sample = (math.floor((elapsed + 1e-6) / step) + 1) * step
-            batch.append((count, elapsed, frame))
-            # Publish the first sample promptly. Limit memory for high resolutions.
-            size = max(1, min(4, 10_000_000 // (frame.width * frame.height)))
-            if (sampled == 0 and not pending) or len(batch) >= size or elapsed - batch[0][1] >= 15:
-                pending.append(pool.submit(compare, batch))
-                batch = []
-            if pending and (len(pending) >= workers + 1 or pending[0].done()):
-                publish()
-        if batch:
-            pending.append(pool.submit(compare, batch))
-        while pending:
-            publish()
-        if not count or (stream.frames and count < stream.frames) or (
-                duration and last + max(.25, 1.5 / float(stream.average_rate or 1)) < duration):
-            raise InvalidMedia("Recording ended early or contained no readable video. Try another file.")
-    return dict(outcome="review" if records else "not_found" if usable else "no_faces",
-                frames=records, groups=group, samples=sampled, usable=usable)
+    def grouped():
+        timeline = sorted(records, key=lambda row: row["seconds"])
+        groups = 0
+        previous = None
+        for item in timeline:
+            if previous is None or item["seconds"] - previous > 1.5 * 60 / fpm:
+                groups += 1
+            item["group"] = groups
+            previous = item["seconds"]
+        return dict(frames=[row.copy() for row in records], groups=groups,
+                    max_score=best_score, reference_quality=reference, **counters)
+
+    with (directory / "samples.jsonl").open("w", encoding="utf-8") as audit:
+        for extra in (False, True):
+            if extra and (not adaptive or counters["qualified"]):
+                break
+            stage = "Checking skipped timestamps" if extra else "Ranking sampled frames"
+            for batch, duration in batches(video, fpm, compare, extra, exhaustive=exhaustive):
+                retired = []
+                for trace, best in batch:
+                    audit.write(json.dumps(trace, allow_nan=False) + "\n")
+                    number, seconds = trace["frame"], trace["seconds"]
+                    counters["samples"] += 1
+                    counters["extra_samples"] += int(extra)
+                    counters["detected"] += trace["detected"]
+                    counters["rejected"] += trace["rejected"]
+                    counters["usable"] += len(trace["faces"])
+                    counters["limited"] += sum(row["limited"] for row in trace["faces"])
+                    if best is None:
+                        continue
+                    item, face, rgb = best
+                    score = item["score"]
+                    best_score = score if best_score is None else max(best_score, score)
+                    counters["qualified"] += int(item["qualifies"])
+                    if not item["qualifies"] and not diagnostics:
+                        continue
+                    if len(records) == top_k and (priority(item), -number) <= (
+                            priority(records[-1]), -records[-1]["frame"]):
+                        continue
+                    rgb.save(directory / f"frame-{number}.png", compress_level=2)
+                    face.save(directory / f"crop-{number}.jpg", quality=95)
+                    records.append(dict(item, frame=number, seconds=seconds, extra=extra,
+                                        comparisons=trace["faces"]))
+                    records.sort(key=lambda row: (not row["qualifies"], -row["score"], row["frame"]))
+                    if len(records) > top_k:
+                        retired.append(records.pop()["frame"])
+                audit.flush()
+                counters["chunks"] += 1
+                update(stage=stage, seconds=seconds, duration=duration, pass_number=2 if extra else 1,
+                       **grouped())
+                for number in retired:
+                    for name in (f"frame-{number}.png", f"crop-{number}.jpg"):
+                        try:
+                            (directory / name).unlink(missing_ok=True)
+                        except PermissionError:
+                            log.warning("Frame still open during ranking: %s", name)
+    outcome = "review" if counters["qualified"] else "not_found" if counters["usable"] else "no_faces"
+    return dict(outcome=outcome, **grouped())
 
 
 def routes(api):
@@ -244,6 +184,22 @@ def routes(api):
         except HTTPException as failure:
             if not allow_review or choice != "epoch67" or not path.is_file():
                 raise
+            # An independently checked pair cutoff can only inform unverified review.
+            review = api.DATA_ROOT / "epoch67-review.json"
+            if review.is_file():
+                try:
+                    data = json.loads(review.read_text(encoding="utf-8"))
+                    stat = path.stat()
+                    if (data["source"] == "epoch67-review-v1" and data["review_only"] is True
+                            and data["sha256"] == checkpoint_hash(path, stat.st_size, stat.st_mtime_ns)
+                            and data["development"]["limit"] in (.0001, .001, .01)
+                            and 0 <= data["false_accept_rate"] <= data["development"]["limit"]
+                            and 0 < data["genuine_accept_rate"] <= 1 and 0 < data["threshold"] <= 1
+                            and min(data["heldout_negative"], data["heldout_genuine"]) >= 1000):
+                        return path, data["threshold"], data
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
+                raise HTTPException(409, "Review profile does not match the selected checkpoint or validation data.")
             # Only use the saved diagnostic row for opt-in, unverified review.
             try:
                 report = json.loads((api.DATA_ROOT / "sface-comparison.json").read_text(encoding="utf-8"))["epoch67"]
@@ -280,13 +236,23 @@ def routes(api):
             with worker:
                 update(status="processing", stage="Loading detector and ResNet")
                 stat = path.stat()
-                encode = encoder(path, (stat.st_size, stat.st_mtime_ns),
+                fingerprint = checkpoint_hash(path, stat.st_size, stat.st_mtime_ns)
+                expected = os.getenv("EXPECTED_CHECKPOINT_SHA256", "").strip().lower()
+                if expected and expected != fingerprint:
+                    raise InvalidMedia("Selected checkpoint differs from EXPECTED_CHECKPOINT_SHA256. Check model selection.")
+                current_path, current_threshold, current_review = config(allow_review=info["review_only"])
+                if (current_path != path or current_threshold != info["threshold"] or
+                        (current_review is not None) != info["review_only"]):
+                    raise InvalidMedia("The checkpoint or calibration changed. Reload and retry.")
+                encode = encoder(path, (stat.st_size, stat.st_mtime_ns, fingerprint),
                                  api.DATA_ROOT if info["quick"] else None)
-                update(stage="Checking reference", setup_seconds=round(time.monotonic()-started, 2))
-                result = analyze(folder, video, encode, info["threshold"], info["fpm"], update, info["top_k"])
+                update(stage="Checking reference", model=path.name, sha256=fingerprint,
+                       device=str(getattr(encode, "device", "unknown")), setup_seconds=round(time.monotonic()-started, 2))
+                result = analyze(folder, video, encode, info["threshold"], info["fpm"], update, info["top_k"],
+                                 info["adaptive"], info["diagnostics"], info["exhaustive"])
                 if info["review_only"] and result["outcome"] == "not_found":
                     result["outcome"] = "no_candidates"
-                update(status="completed", **result)
+                update(status="completed", device=str(getattr(encode, "device", "unknown")), **result)
         except Exception as exc:
             log.exception("Automatic job %s failed", folder.name)
             message = "Processing failed. Check the recording, model dependencies and server log."
@@ -302,7 +268,9 @@ def routes(api):
     @router.post("", status_code=202)
     async def start(tasks: BackgroundTasks, query_image: UploadFile = File(...),
                     video: UploadFile = File(...), fpm: int = Query(10), review_only: bool = Query(False),
-                    top_k: int = Query(25, ge=1, le=100), quick: bool = Query(False)):
+                    top_k: int = Query(25, ge=1, le=100), quick: bool = Query(False),
+                    adaptive: bool = Query(False), diagnostics: bool = Query(False),
+                    exhaustive: bool = Query(False)):
         if quick and not review_only:
             raise HTTPException(422, "Fast scan requires unverified candidate review.")
         if fpm not in (1, 5, 10, 15, 30, 60, 120):
@@ -314,10 +282,12 @@ def routes(api):
         folder.mkdir(mode=0o700, parents=True)
         source = folder / "recording"
         try:
-            await api.save_upload(query_image, folder / "reference", {".jpg", ".jpeg", ".png"}, api.MAX_IMAGE_BYTES)
+            await api.save_upload(query_image, folder / "reference", {".jpg", ".jpeg", ".png", ".webp"}, api.MAX_IMAGE_BYTES)
             await api.save_upload(video, source, {".avi", ".mp4", ".mov", ".mkv", ".webm"}, api.MAX_VIDEO_BYTES)
             info = dict(id=folder.name, instance=instance, status="queued", filename=Path(video.filename.replace(chr(92), "/")).name,
-                        threshold=threshold, fpm=fpm, quick=quick, top_k=top_k, samples=0, review_only=review_only)
+                        threshold=threshold, fpm=fpm, quick=quick, top_k=top_k,
+                        adaptive=adaptive or exhaustive, diagnostics=diagnostics, exhaustive=exhaustive,
+                        samples=0, review_only=review_only)
             api.write_job(folder, info)
             tasks.add_task(run, folder, source, path, info.copy())
             return info
@@ -345,6 +315,9 @@ def routes(api):
     @router.get("/{job_id}/{name}")
     def media(job_id: str, name: str):
         folder, job = read(job_id)
+        if name == "samples.jsonl" and job["status"] == "completed" and (folder / name).is_file():
+            return FileResponse(folder / name, filename="samples.jsonl", media_type="application/x-ndjson",
+                                headers={"Cache-Control": "private, no-store"})
         if (job["status"] not in {"completed", "processing"} or
                 (name != "query.jpg" and name not in {item for row in job.get("frames", [])
                  for item in (f"frame-{row['frame']}.png", f"crop-{row['frame']}.jpg")}) or

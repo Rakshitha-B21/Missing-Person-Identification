@@ -55,7 +55,10 @@ file.parent.mkdir(parents=True, exist_ok=True)
 file.write_bytes(b"test")
 original = automatic.profile
 automatic.profile = lambda *args: original(*args) if (main.DATA_ROOT / "sface-comparison.json").exists() else .85
-automatic.encoder = lambda *args: lambda image, reference=False: [(np.array([1.,0.]), image)]
+def fake_encoder(*args):
+    miss = (main.DATA_ROOT / "below").exists()
+    return lambda image, reference=False: [(np.array([0.,1.] if miss and not reference else [1.,0.]), image)]
+automatic.encoder = fake_encoder
 uvicorn.run(main.app, host="127.0.0.1", port=8014)
 """
     with (scratch / "api.log").open("w") as api_log, (scratch / "frontend.log").open("w") as ui_log:
@@ -152,8 +155,20 @@ uvicorn.run(main.app, host="127.0.0.1", port=8014)
                 page.get_by_label("Fast scan", exact=False).check()
                 search.click()
                 page.get_by_text("Unverified candidate frames").wait_for(timeout=12000)
+                page.get_by_text("Processing details").click()
                 page.get_by_text("YuNet fast scan", exact=False).wait_for()
                 assert page.get_by_role("button", name="Confirm sighting").count() == 0
+                (scratch / "backend-data/below").touch()
+                search.click()
+                page.get_by_text("No Reliable Match Found").wait_for(timeout=20000)
+                page.get_by_text("Below cutoff · Inspection only").first.wait_for()
+                assert page.get_by_role("button", name="Confirm sighting").count() == 0
+                page.get_by_text("Processing details").click()
+                with page.expect_download() as trace:
+                    page.get_by_role("button", name="Download scan log").click()
+                rows = [json.loads(line) for line in trace.value.path().read_text().splitlines()]
+                assert len(rows) == 48 and len(set(row["frame"] for row in rows)) == 48
+                assert all(row["faces"][0]["score"] == 0 for row in rows)
                 browser.close()
             print("PASS: generated video, controlled embeddings, paging, download, confirmation, manual notes preserved")
         finally:

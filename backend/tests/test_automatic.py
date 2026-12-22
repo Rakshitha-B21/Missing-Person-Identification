@@ -126,6 +126,29 @@ class AutomaticTests(unittest.TestCase):
         self.assertTrue(result["review_only"])
         self.assertEqual(len(result["frames"]), 3)
 
+    def test_review_validation_is_bound_to_checkpoint_and_never_enables_confirmation(self):
+        (self.root / "pilot-cutoff.json").unlink()
+        report = dict(source="epoch67-review-v1", review_only=True, sha256=calibration.digest(self.weights),
+                      development={"limit":.001}, false_accept_rate=.0009, genuine_accept_rate=.1,
+                      threshold=.66, heldout_negative=1200, heldout_genuine=1200)
+        (self.root / "epoch67-review.json").write_text(json.dumps(report))
+        response = self.client.get(self.url + "/availability", headers=self.auth)
+        self.assertEqual(response.json()["threshold"], .66)
+        self.assertTrue(response.json()["review_only"])
+        self.weights.write_bytes(b"new weights")
+        self.assertEqual(self.client.get(self.url + "/availability", headers=self.auth).status_code, 409)
+
+    def test_private_scan_trace(self):
+        result = self.submit(self.clip(), [[0,1]] * 3)
+        self.assertEqual(result["qualified"], 0)
+        self.assertEqual(result["max_score"], 0)
+        url = self.job + "/samples.jsonl"
+        self.assertEqual(self.client.get(url).status_code, 401)
+        rows = self.client.get(url, headers=self.auth)
+        self.assertEqual(rows.status_code, 200)
+        self.assertEqual([json.loads(line)["seconds"] for line in rows.text.splitlines()], [0,4,8])
+        self.assertIn("no-store", rows.headers["cache-control"])
+
     def test_wrong_checkpoint(self):
         self.weights.write_bytes(b"wrong checkpoint")
         self.assertEqual(self.client.get(self.url + "/availability", headers=self.auth).status_code, 409)

@@ -20,22 +20,62 @@ In another PowerShell window from the project root run
 Set-Location frontend
 npm install
 $env:VITE_API_URL="http://127.0.0.1:8000"
-npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
+node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173 --strictPort
 ```
 
-Open http://127.0.0.1:5173 and authenticate. Use a clear single-face JPG or PNG. Select MP4, WebM, MKV, MOV or AVI and choose how many frames per minute to inspect. Denser sampling can catch shorter appearances and increases processing time, disk use and opportunities for false alarms. RetinaFace may need to download its weights on first use.
+Open http://127.0.0.1:5173 and authenticate. Use a clear single-face JPG, PNG or WebP. Select MP4, WebM, MKV, MOV or AVI and choose how many frames per minute to inspect. Denser sampling can catch shorter appearances and increases processing time, disk use and opportunities for false alarms. RetinaFace may need to download its weights on first use.
+
+## Investigate a missed appearance
+
+Use the **Automatic Missing Person Detection** tab. For a short test clip start at 60 frames per minute with Adaptive scan and Include closest comparisons checked. Enable Every frame on retry for a slower second pass over all the skipped frames. If the first pass already has a qualifying frame, no retry runs. Sampling uses decoded video timestamps, relative to the first video frame. Fourfold sampling selects extra time bins and excludes frames already processed. The two passes stream separately from the same local recording. They do not put the whole recording into memory.
+
+**No Reliable Match Found** means that no eligible comparison met the cutoff. A person may still be present. **Inconclusive** means no face could be compared. If decoding fails the application reports an error. A diagnostic gallery can contain low scores even with zero qualifying frames. Never count these frames as matches. Each card shows the full frame, crop, timestamp and raw cosine. Expand the face comparisons to see the other scores and their source boxes in left, top, right, bottom pixels. Group numbers describe nearby retained frames, not distinct people.
+
+Open **Processing details** to check the detector, actual processing device, checkpoint filename and SHA-256. **Download scan log** exports samples.jsonl for the completed job. Each line has a frame number, seconds, pass flag, detected and rejected counts, and scores and quality measurements for usable faces. Sort by seconds for timeline order. Brightness is mean grayscale intensity. Sharpness is Laplacian variance, which varies by resolution. Neither is identity confidence. This sensitive file is stored with the job. Remove old job folders under your retention policy.
+
+### Local control with your weights
+
+From the project root run
+
+```powershell
+python -m backend.app.check_match
+```
+
+This checks the strict epoch-67 load, cosine consistency of a repeated input and two adjacent crops of one track in the bundled cctv_test.mp4. It reports raw scores without asserting identity. To inspect the first frame at or after a known appearance, supply your own local filenames and time in seconds. For example, for a sighting at 19.37 seconds run
+
+```powershell
+python -m backend.app.check_match --reference ".\query_person.jpeg" --video ".\cctv.mp4" --at 19.37
+```
+
+YuNet is the diagnostic default. Add --retina for RetinaFace. Compare the source coordinates with the person you marked. A missing box points to detection. A rejected box points to crop size or alignment. A usable box with a low score points to recognition or image quality. Multiple comparisons can occur in a frame. Do not assume the highest-scoring box corresponds to the marked person.
+
+The repository defines a ResNet-50 with a normalized 512-dimensional projection and a linear classifier trained with cross-entropy. No ArcFace checkpoint or ArcFace margin loss is bundled. The app checks architecture, epoch for epoch 67, identity mapping, strict state dictionary and output shape. To pin a trusted file set EXPECTED_CHECKPOINT_SHA256 in backend/.env to its full hash. Change it when intentionally switching models. The saved pilot assumes the original epoch-67 features. Do not reuse it with unrelated weights.
+
+### Detection and score handling
+
+Reference and video use RGB input, BGR detection, the same five-point alignment or fallback crop, RGB conversion, 112 by 112 resizing, channel normalization with mean and standard deviation 0.5, and an L2-normalized embedding. Cosine is computed from the original vectors. Detection may retry with local contrast enhancement on empty detail frames, while embedding always uses original pixels. A reference must contain one detected face with at least a 32-pixel short edge. Boxes under 16 pixels, flat images and unalignable tiny crops are rejected. Aligned faces of 16–31 pixels and larger fallback crops are inspection only. A limited reference prevents all comparisons from qualifying. These are quality heuristics, not validated accuracy guarantees. YuNet uses a 640-pixel maximum side on the initial pass and up to 1280 on the adaptive pass. CUDA memory exhaustion triggers CPU fallback.
+
+### Optional independent review calibration
+
+If the original strict calibration fails, the existing saved review cutoff remains diagnostic. For an optional review-only operating point choose a per-pair false acceptance budget before inspecting any holdout results. For example, for a 0.1% development limit use
+
+```powershell
+python -m backend.app.verify_epoch67 --review-limit 0.001
+```
+
+This requires the previous epoch-67 pilot files from the same model plus the official verification pairs. The program selects the cutoff on the pilot, excludes known training and pilot identities from verification using numeric identity prefixes, then checks the fixed cutoff once. Do not tune against this holdout. It saves epoch67-review-report.json and only writes epoch67-review.json if the observed false rate stays within budget and there are genuine acceptances. This screening check does not guarantee useful recall. A failed run leaves active profiles unchanged. A passing result is bound to the checkpoint and can only enable unverified review. A pairwise rate on cropped faces does not measure the risk of a false alert during a long recording. Validate separately on labeled CCTV from the intended cameras.
 
 ## Interpreting the output
 
 The model compares normalized 512-dimensional embeddings. The pilot splits known identities into two groups and partitions unknown images. It picks a cutoff just above the largest development impostor score and requires genuine acceptances on both splits and zero observed held-out false acceptances. A failed check needs model and data review. Do not substitute classification accuracy or a TPIR value. The pilot cannot establish CCTV accuracy. Before operational use, evaluate independent recordings with and without the target, including low light, blur, off-axis views and different cameras. Measure false alerts per recording and missed sightings.
 
-Choose 1–100 top frames (default 25). Each sampled frame contributes its best scoring face. The gallery updates during processing, retaining the highest scores across the recording with earlier timestamps winning ties. Provisional frames may disappear when better matches arrive. Wait for completion before drawing conclusions. The reference and recording name appear above the gallery.
+Choose 1–100 top frames (default 25). Each sampled frame contributes its best qualifying face or, when enabled, its closest inspection crop. Qualifying frames rank first. The gallery updates during processing, retaining the highest scores across the recording with earlier timestamps winning ties. Provisional frames may disappear when better matches arrive. Wait for completion before drawing conclusions. The reference and recording name appear above the gallery.
 
 Run the UI and API on the same computer using the loopback addresses above. The browser sends the complete recording to the local API before processing. Allow free space for both the multipart temporary file and the working copy, plus extracted frames. The default MAX_CCTV_VIDEO_BYTES limit is 200 GiB. Decoding runs sequentially for timestamp accuracy. Sampled frames are grouped into bounded chunks of up to four, smaller at high resolutions or sparse sampling rates. Up to two worker threads compare chunks concurrently and merge in recording order. Set CCTV_CHUNK_WORKERS=1 in backend/.env and restart if memory is tight or the GPU is saturated. Each API process runs one automatic job at a time.
 
 When the saved SFace comparison contains the failed epoch-67 pilot, the optional unverified review uses the 0.50 diagnostic cutoff after acknowledgement. It shows possible candidates or an inconclusive outcome. It cannot confirm presence or absence. The following calibrated outcomes apply only to searches with a passing profile.
 
- Time groups indicate adjacent detections, not unique individuals. Scores are cosine similarities, not probabilities. Inspect original frames and independently verify candidates. Confirm sighting changes the displayed status for this session only. No qualifying score with usable faces gives PERSON NOT FOUND. No usable faces gives an inconclusive result. Decode and model failures give processing errors. Short appearances and poor-quality faces can be missed.
+Time groups indicate adjacent detections, not unique individuals. Scores are cosine similarities, not probabilities. Inspect original frames and independently verify candidates. Confirm sighting changes the displayed status for this session only. No qualifying score with usable faces gives No Reliable Match Found. No usable faces gives an inconclusive result. Decode and model failures give processing errors. Short appearances and poor-quality faces can be missed.
 
 Automatic jobs use MISSING_PERSON_DATA (default backend/data) under automatic/<job-id>. Source uploads are removed after processing. Reference previews, candidate PNGs, crop JPGs and job.json remain on disk until removed. Restrict access to this folder, follow your retention policy and clean up interrupted jobs. Signing out does not delete server files. Download needed evidence before leaving the session.
 

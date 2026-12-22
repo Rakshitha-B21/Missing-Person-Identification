@@ -41,7 +41,7 @@ def compare_rates(pos, neg):
     for budget in (0., .0001, .001, .01):
         boundary = descending[int(budget * len(neg))]
         cutoff = float(np.nextafter(boundary, np.inf))
-        rows.append(dict(limit=budget, false=float((neg >= cutoff).mean()),
+        rows.append(dict(limit=budget, cutoff=cutoff, false=float((neg >= cutoff).mean()),
                          genuine=float((pos >= cutoff).mean())))
     return rows
 
@@ -117,7 +117,7 @@ def evaluate(selected, vectors, cutoff):
                 genuine_accept_rate=yes / genuine, false_accept_rate=false / other)
 
 
-def main(candidate=False, contrastive=False):
+def main(candidate=False, contrastive=False, review_limit=None):
     kind = "contrastive" if contrastive else "metric"
     from dotenv import load_dotenv
     import torch
@@ -131,6 +131,8 @@ def main(candidate=False, contrastive=False):
     target = base / (f"{kind}-cutoff.json" if candidate else "pilot-cutoff.json")
     checkpoint = ROOT / "checkpoints/resnet50_epoch67.pth"
     folder = ROOT / "dataset/QMUL-SurvFace/Face_Verification_Test_Set"
+    if candidate and review_limit is not None:
+        raise ValueError("Review calibration requires the original epoch-67 pilot")
     if candidate:
         from unittest.mock import patch
         checkpoint = ROOT / f"checkpoints/resnet50_{kind}.pth"
@@ -171,6 +173,14 @@ def main(candidate=False, contrastive=False):
             raise SystemExit("No usable candidate cutoff. Features saved. Automatic candidate search remains disabled.")
         if digest(checkpoint) != before:
             raise RuntimeError("Candidate changed during pilot")
+    elif review_limit is not None:
+        # Select on the development set alone. Never retune on the held-out pairs.
+        dev = {}
+        _, excluded = develop(ev.OUTPUT, dev)
+        point = next(row for row in dev["equal_limits"] if row["limit"] == review_limit)
+        cutoff = point["cutoff"]
+        if not 0 < cutoff <= 1 or not point["genuine"]:
+            raise SystemExit("No candidate cutoff for this limit. Profiles unchanged.")
     else:
         cutoff, excluded = develop(ev.OUTPUT)
     print(f"Fixed development cutoff {cutoff:.8f}", flush=True)
@@ -212,6 +222,15 @@ def main(candidate=False, contrastive=False):
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(report, indent=2), encoding="utf-8")
         temp.replace(path)
+    if review_limit is not None:
+        # Never promote the exploratory result to an identification profile.
+        report.update(source="epoch67-review-v1", development=point, review_only=True)
+        save(base / "epoch67-review-report.json")
+        if report["false_accept_rate"] > review_limit or not report["accepted_genuine"]:
+            raise SystemExit("Held-out review check failed. Report saved. Active profiles unchanged.")
+        save(base / "epoch67-review.json")
+        print("Review-only cutoff saved. This does not validate CCTV identity or absence.")
+        return
     save(base / (f"{kind}-verification.json" if candidate else "epoch67-verification.json"))
     if report["accepted_negative"] or not report["accepted_genuine"]:
         target.unlink(missing_ok=True)
@@ -224,4 +243,8 @@ def main(candidate=False, contrastive=False):
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--review-limit", type=float, choices=(.0001, .001, .01),
+                        help="Fit a review-only cutoff at a preselected per-comparison false accept limit.")
+    main(review_limit=parser.parse_args().review_limit)
