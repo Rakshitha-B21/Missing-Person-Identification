@@ -38,7 +38,7 @@ def profile(base, checkpoint):
             return score
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    raise HTTPException(409, "Run the local pilot calibration for your epoch-67 checkpoint first.")
+    raise HTTPException(409, "From the project root run python -m backend.app.verify_epoch67 and check the report.")
 
 
 @lru_cache(maxsize=1)
@@ -158,7 +158,13 @@ def routes(api):
     def availability(response: Response):
         response.headers["Cache-Control"] = "no-store"
         _, cutoff = config()
-        return {"threshold": cutoff}
+        result = {"threshold": cutoff}
+        summary = api.DATA_ROOT / "pilot-cutoff.json"
+        if summary.is_file():
+            data = json.loads(summary.read_text(encoding="utf-8"))
+            if data.get("heldout_genuine"):
+                result["recall"] = data["accepted_genuine"] / data["heldout_genuine"]
+        return result
 
     def run(folder, video, path, info):
         def update(**fields):

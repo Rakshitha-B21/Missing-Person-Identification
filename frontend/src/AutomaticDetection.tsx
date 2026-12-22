@@ -39,6 +39,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
   const [video,setVideo]=useState<File>();
   const [preview,setPreview]=useState("");
   const [fpm,setFpm]=useState(60);
+  const [recall,setRecall]=useState<number>();
   const [threshold,setThreshold]=useState<number>();
   const [attempt,retry]=useState(0);
   const [problem,setProblem]=useState("");
@@ -58,7 +59,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
     fetch(endpoint+"/availability",{headers}).then(async r=>{
       const result=await r.json();
       if(!r.ok)throw Error(result.detail||"Check backend configuration.");
-      if(live)setThreshold(result.threshold);
+      if(live){setThreshold(result.threshold);setRecall(result.recall)}
     }).catch(e=>{if(live)setProblem(e.message)});
     return ()=>{live=false};
   },[attempt,headers,endpoint]);
@@ -104,6 +105,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
         <button className="primary" disabled={!photo||!video||active||sending||!threshold} onClick={start}><Search size={16}/>{sending?"Uploading…":"Start Search"}</button></div>
       {problem&&<div className="auto-row"><span role="alert" className="error">{problem}</span>
         <button className="secondary" onClick={()=>active?recheck(poll+1):retry(attempt+1)}>{active?"Retry status":"Check configuration"}</button></div>}
+      {threshold && recall!==undefined && <p role="status">The model detected {(recall*100).toFixed(2)}% of same-person comparisons in the offline check. CCTV results may differ. Use Manual Review to check for missed appearances.</p>}
       <p>{threshold?"Pilot cosine cutoff "+threshold.toFixed(5)+" · Review candidates manually. A score does not establish identity.":"The local calibration profile is required before upload."}</p>
     </section>
     {active&&job&&<section className="panel" role="status"><b>{job.stage||"Queued"}</b>

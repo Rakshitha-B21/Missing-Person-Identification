@@ -1,0 +1,146 @@
+"""Use the entire previous pilot for development and separate pairs for testing."""
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+from scipy.io import loadmat
+
+from .calibration import ROOT, digest
+
+
+def identity(name):
+    prefix = str(name).split("_", 1)[0]
+    if not prefix.isdecimal():
+        raise ValueError(f"Unknown identity naming convention: {name}")
+    return int(prefix)
+
+
+def unit(x):
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim != 2 or x.shape[1] != 512 or not np.isfinite(x).all():
+        raise ValueError("Invalid feature matrix")
+    lengths = np.linalg.norm(x, axis=1, keepdims=True)
+    if (lengths < 1e-8).any():
+        raise ValueError("Empty embedding")
+    return x / lengths
+
+
+def develop(folder):
+    def read(split):
+        names = (folder / f"{split}_filenames.txt").read_text(encoding="utf-8-sig").splitlines()
+        ids = np.array([identity(Path(n).name) for n in names])
+        features = unit(np.load(folder / f"{split}_features.npy", allow_pickle=False))
+        if len(ids) != len(features) or not names:
+            raise ValueError("Pilot filenames and features disagree")
+        return ids, features
+
+    labels, gallery = read("gallery")
+    known, mated = read("mated_probe")
+    unknown, unmated = read("unmated_probe")
+    if set(unknown) & set(labels) or not set(known).issubset(labels):
+        raise ValueError("Check pilot identity labels before continuing")
+    # Reproduce the single-reference policy, now using all pilot identities.
+    ids, first = np.unique(labels, return_index=True)
+    refs = gallery[first]
+    scores = mated @ refs.T
+    same = known[:, None] == ids[None, :]
+    cutoff = float(max(scores[~same].max(), (unmated @ refs.T).max())) + 1e-6
+    if not 0 < cutoff <= 1 or not (scores[same] >= cutoff).any():
+        raise ValueError("No usable development cutoff. Review training and pilot labels.")
+    return cutoff, set(labels) | set(known) | set(unknown)
+
+
+def pairs(folder, excluded):
+    result = {}
+    for kind in ("positive", "negative"):
+        key = kind + "_pairs_names"
+        rows = loadmat(folder / (key + ".mat"))[key]
+        selected = []
+        for row in rows:
+            a, b = (str(np.asarray(cell).item()).strip() for cell in row)
+            if any(Path(n).name != n or "/" in n or chr(92) in n for n in (a, b)):
+                raise ValueError("Unexpected filename in verification data")
+            i, j = identity(a), identity(b)
+            if (i == j) != (kind == "positive") or a == b:
+                raise ValueError("Pair labels inconsistent with filename identities")
+            if i not in excluded and j not in excluded:
+                selected.append((a, b))
+        result[kind] = selected
+        print(f"{kind}: retained {len(selected)} of {len(rows)}", flush=True)
+    return result
+
+
+def evaluate(selected, vectors, cutoff):
+    def count(kind):
+        rows = selected[kind]
+        return sum(int(vectors[a] @ vectors[b] >= cutoff) for a, b in rows)
+    genuine, other = len(selected["positive"]), len(selected["negative"])
+    yes, false = count("positive"), count("negative")
+    return dict(threshold=cutoff, heldout_genuine=genuine, heldout_negative=other,
+                accepted_genuine=yes, accepted_negative=false,
+                genuine_accept_rate=yes / genuine, false_accept_rate=false / other)
+
+
+def main():
+    from dotenv import load_dotenv
+    import torch
+    from torch.utils.data import DataLoader
+    sys.path.insert(0, str(ROOT / "resnet15"))
+    import official_evaluation as ev
+
+    load_dotenv(ROOT / "backend/.env")
+    base = Path(os.getenv("MISSING_PERSON_DATA", ROOT / "backend/data")).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    target = base / "pilot-cutoff.json"
+    checkpoint = ROOT / "checkpoints/resnet50_epoch67.pth"
+    folder = ROOT / "dataset/QMUL-SurvFace/Face_Verification_Test_Set"
+    cutoff, excluded = develop(ev.OUTPUT)
+    print(f"Fixed development cutoff {cutoff:.8f}", flush=True)
+    fingerprint = digest(checkpoint)
+    state = ev.load_checkpoint(checkpoint)
+    ev.validate_checkpoint_architecture(state)
+    if state.get("epoch") != 67:
+        raise ValueError("Expected an epoch-67 checkpoint")
+    mapping = ev.validate_identity_mapping(state["identity_to_label"])
+    excluded.update(identity(key) for key in mapping)
+    selected = pairs(folder, excluded)
+    if min(map(len, selected.values())) < 1000:
+        raise ValueError("Too few independent pairs for the local check. Search profile unchanged.")
+    names = sorted({n for rows in selected.values() for pair in rows for n in pair})
+    dataset = ev.FaceDataset(folder / "verification_images", names)
+    model = ev.ResNet50(num_classes=len(mapping), pretrained=False)
+    model.load_state_dict(state["model_state_dict"])
+    del state
+    model.eval()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    print(f"Checking {len(names)} images on {device}", flush=True)
+    vectors = {}
+    with torch.inference_mode():
+        for step, batch in enumerate(DataLoader(dataset, batch_size=8, shuffle=False)):
+            embeddings, _ = model(batch.to(device))
+            start = len(vectors)
+            vectors.update(zip(names[start:start + len(batch)], unit(embeddings.cpu().numpy())))
+            if step % 20 == 0 or len(vectors) == len(names):
+                print(f"{len(vectors)}/{len(names)} images", flush=True)
+    report = evaluate(selected, vectors, cutoff)
+    report.update(sha256=fingerprint, source="epoch67-pairs-v1")
+    if digest(checkpoint) != fingerprint:
+        raise RuntimeError("Checkpoint changed during verification")
+    print(json.dumps(report, indent=2))
+    def save(path):
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        temp.replace(path)
+    save(base / "epoch67-verification.json")
+    if report["accepted_negative"] or not report["accepted_genuine"]:
+        target.unlink(missing_ok=True)
+        raise SystemExit("Independent check failed. Automatic search disabled. Manual Review remains available.")
+    save(target)
+    print("Candidate review enabled. Check genuine_accept_rate for missed matches. CCTV accuracy remains unknown.")
+
+
+if __name__ == "__main__":
+    main()

@@ -45,3 +45,11 @@ npm --prefix frontend run build
 ```
 
 The automatic tests use synthetic media and controlled vectors. They do not measure recognition accuracy.
+
+## Independent pair check after a failed pilot
+
+For an existing epoch-67 pilot, run `python -m backend.app.verify_epoch67` from the repository root instead of repeating --confirm-epoch67. Use the same local environment and the existing QMUL-SurvFace Face_Verification_Test_Set. Stop the API during verification. The command reads the previous pilot features, checkpoint training labels, both MAT files and local JPGs. It uses one gallery photo per identity and sets a cutoff above the maximum impostor similarity across the entire development pilot, including the previous failed holdout. That pilot is no longer an independent test.
+
+The verification command assumes shared numeric identity prefixes across splits. It checks labels against those prefixes, excludes both training and pilot identities and requires at least 1,000 retained pairs per class as a local minimum. It processes each distinct retained image once using the existing evaluation transform. Progress appears in the terminal. The report is in backend/data/epoch67-verification.json unless MISSING_PERSON_DATA changes the destination.
+
+The local screening rule requires zero observed false accepts and at least one genuine acceptance. This is a weak screening check, not a minimum recall guarantee. A completed failed check removes the active profile. A successful check saves a profile for candidate review. The UI reports the measured genuine acceptance rate. A low rate means many appearances may be missed. Do not tune the cutoff using these test outcomes or use the results as proof of presence or absence. Validate separately on authorized CCTV recordings before operational use.
