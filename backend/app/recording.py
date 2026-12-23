@@ -58,7 +58,7 @@ def spaced(source, stream, duration, fpm):
                 previous = elapsed
 
 
-def sequential(source, stream, duration, fpm, extra, exhaustive):
+def sequential(source, stream, duration, fpm, extra, exhaustive, *, every=False):
     start = last = None
     count = 0
     coarse = fine = -1
@@ -74,14 +74,46 @@ def sequential(source, stream, duration, fpm, extra, exhaustive):
         base, dense = math.floor(tick), math.floor(4*tick)
         selected = ((exhaustive or dense > fine) and base == coarse) if extra else base > coarse
         coarse, fine = base, dense
-        if selected:
+        if every or selected:
             yield count, elapsed, frame
     if not count or (stream.frames and count < stream.frames) or (
             duration and last + max(.25, 1.5 / float(stream.average_rate or 1)) < duration):
         raise InvalidMedia("Recording ended early or contained no readable video. Try another file.")
 
 
-def batches(video, fpm, compare, extra=False, *, exhaustive=False, adaptive=False):
+def around(source, stream, centers, offset):
+    """Decode merged verification windows. Keep native PTS and bound dense sampling."""
+    first = next(source.decode(stream), None)
+    if first is None:
+        raise InvalidMedia("No readable frames in the recording.")
+    origin = timestamp(first)
+    intervals = []
+    for t in sorted(centers):
+        if intervals and t - 1.5 <= intervals[-1][1]:
+            intervals[-1][1] = t + 1.5
+        else:
+            intervals.append([max(0., t-1.5), t+1.5])
+    previous = -1.
+    for start, end in intervals:
+        source.seek(int((origin+start) / stream.time_base), stream=stream,
+                    backward=True, any_frame=False)
+        found = False
+        for frame in source.decode(stream):
+            elapsed = timestamp(frame)-origin
+            if elapsed > end:
+                break
+            if elapsed < start or elapsed - previous < 1/30 - 1e-4:
+                continue
+            found = True
+            offset += 1
+            previous = elapsed
+            yield offset, elapsed, frame
+        if not found:
+            raise InvalidMedia("Could not verify timestamps near a potential sighting.")
+
+
+def batches(video, fpm, compare, extra=False, *, exhaustive=False, adaptive=False,
+            windows=None, offset=0, all_frames=False):
     import av
 
     workers = max(1, min(2, int(os.getenv("CCTV_CHUNK_WORKERS", "2"))))
@@ -95,7 +127,11 @@ def batches(video, fpm, compare, extra=False, *, exhaustive=False, adaptive=Fals
         stream.codec_context.thread_type = "AUTO"
         stream.codec_context.options = {"err_detect": "explode"}
         duration = float(stream.duration * stream.time_base) if stream.duration else None
-        if fpm <= 2 and not (adaptive or extra or exhaustive):
+        if windows is not None:
+            samples = around(source, stream, windows, offset)
+        elif all_frames:
+            samples = sequential(source, stream, duration, fpm, False, False, every=True)
+        elif fpm <= 2 and not (adaptive or extra or exhaustive):
             if not duration and source.duration and len(source.streams) == 1:
                 duration = source.duration / av.time_base
             if duration and duration > 0:

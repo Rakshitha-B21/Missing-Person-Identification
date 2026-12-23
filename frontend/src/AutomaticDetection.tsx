@@ -5,7 +5,7 @@ import "./automatic.css";
 type Headers = {"X-Admin-Key":string};
 type Comparison = {score:number;limited?:boolean;qualifies?:boolean;aligned?:boolean;size?:number;box?:number[]}
 type Frame = Comparison & {comparisons?:Comparison[];extra?:boolean;frame:number;seconds:number;score:number;group:number};
-type Job = {fpm:number;adaptive?:boolean;ambiguous?:number;model?:string;device?:string;sha256?:string;detected?:number;limited?:number;rejected?:number;
+type Job = {embedding?:string;fully_checked?:boolean;fpm:number;adaptive?:boolean;ambiguous?:number;model?:string;device?:string;sha256?:string;detected?:number;limited?:number;rejected?:number;
   max_score?:number;extra_samples?:number;pass_number?:number;reference_quality?:Comparison;quick?:boolean;runtime?:number;setup_seconds?:number;chunks?:number;qualified?:number;usable?:number;top_k?:number;review_only?:boolean;id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
   threshold:number;samples:number;seconds?:number;duration?:number;groups?:number;frames?:Frame[]};
 
@@ -80,7 +80,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
   const [preview,setPreview]=useState("");
   const [fpm,setFpm]=useState(2);
   const [recall,setRecall]=useState<number>();
-  const [pilot,setPilot]=useState<{review_only?:boolean;genuine_accept_rate:number;false_accept_rate:number}>();
+  const [pilot,setPilot]=useState<{engine?:string;review_only?:boolean;genuine_accept_rate:number;false_accept_rate:number}>();
   const [agreed,setAgreed]=useState(false);
   const [threshold,setThreshold]=useState<number>();
   const [attempt,retry]=useState(0);
@@ -161,7 +161,8 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
       </div>
       {pilot&&<div>
         <h3>Unverified candidate review</h3>
-        <p>No validated CCTV identification threshold. At similarity {threshold?.toFixed(4)}, the {pilot.review_only?"held-out pair check":"pilot"} accepted {(pilot.genuine_accept_rate*100).toFixed(2)}% of same-person pairs and {(pilot.false_accept_rate*100).toFixed(3)}% of different-person pairs. Missed detections and unrelated faces are possible.</p>
+        {pilot.engine==="sface"?<p>SFace checks nearby frames for repeated evidence. A candidate needs independent review. Brief appearances can be missed.</p>:
+        <p>No validated CCTV identification threshold. At similarity {threshold?.toFixed(4)}, the {pilot.review_only?"held-out pair check":"pilot"} accepted {(pilot.genuine_accept_rate*100).toFixed(2)}% of same-person pairs and {(pilot.false_accept_rate*100).toFixed(3)}% of different-person pairs. Missed detections and unrelated faces are possible.</p>}
         <label><input type="checkbox" checked={agreed} disabled={!!active||sending} onChange={e=>setAgreed(e.target.checked)}/> I understand these frames cannot establish identity or absence.</label>
       </div>}
       <details className="auto-report"><summary>Scan options</summary>
@@ -193,6 +194,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
         job.review_only?"Unverified candidate frames":confirmed?"PERSON FOUND · Reviewer confirmed":"Potential match · Review required":
         job.outcome==="no_faces"?"Inconclusive · No usable faces":
         job.outcome==="ambiguous"?"Inconclusive · Multiple possible faces":
+        job.outcome==="not_found"&&job.fully_checked?"PERSON NOT FOUND · All frames checked":
         job.outcome==="not_found"&&!job.review_only?"PERSON NOT FOUND · Sampled frames only":"No Reliable Match Found"}</h2>
       {job.outcome==="ambiguous"&&<p>More than one face passed the cutoff in the same frame. Check the recording manually.</p>}
       {!active&&!frames.length&&<p>The search cannot rule out a missed appearance. Try a denser scan or Manual Review.</p>}
@@ -204,7 +206,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
         <p>{job.ambiguous||0} frames excluded because several faces passed the cutoff.</p>
         <p>{job.quick?"YuNet fast scan":"RetinaFace"} · {job.runtime}s on server (setup {job.setup_seconds}s)</p>
         <p>{job.detected} boxes · {job.rejected} rejected · {job.limited} limited comparisons · {job.chunks} chunks</p>
-        <p>{job.model} · ResNet-50 · 512 dimensions · {job.device}</p>
+        <p>{job.model} · {job.embedding} · {job.device}</p>
         {job.reference_quality?.size&&<p>Reference face · {job.reference_quality.size}px short edge · {job.reference_quality.aligned?"five-point aligned":"fallback crop"}</p>}
         <p>Checkpoint SHA-256 <code>{job.sha256}</code></p>
         {!active&&<button className="secondary" onClick={downloadLog}>Download scan log</button>}
@@ -214,7 +216,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
         <small className="auto-badge">{confirmed===f.frame?"Reviewer confirmed":"Unverified candidate"}</small>
         <div className="auto-images"><Evidence url={url} name={"frame-"+f.frame+".png"} headers={headers} alt="Full frame"/>
         <Evidence url={url} name={"crop-"+f.frame+".jpg"} headers={headers} alt="Face crop"/></div>
-        <b>{stamp(f.seconds)} · {job.fpm<=2&&!job.adaptive?"Sample":"Frame"} {f.frame}</b><p>Group {f.group} · Cosine similarity {f.score.toFixed(4)}</p>
+        <b>{stamp(f.seconds)} · {(job.fpm<=2&&!job.adaptive)||(job.model==="sface-2021dec.onnx"&&!job.fully_checked)?"Sample":"Frame"} {f.frame}</b><p>Group {f.group} · Cosine similarity {f.score.toFixed(4)}</p>
         <details className="auto-report"><summary>{f.comparisons?.length||1} face comparison(s) · {f.extra?"Adaptive":"Initial"} pass</summary>
           {f.comparisons?.map((c,i)=><p key={i}>Face {i+1} · {c.score.toFixed(4)} · {c.size}px short edge · {c.aligned?"aligned":"fallback crop"} {c.box&&" · box "+c.box.join(", ")}</p>)}
         </details>

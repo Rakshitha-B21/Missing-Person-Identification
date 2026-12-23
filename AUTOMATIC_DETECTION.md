@@ -8,11 +8,11 @@ Use Python 3.11 or 3.12 and your existing model environment. Keep ADMIN_API_KEY 
 
 ```powershell
 python -m pip install -r backend/requirements-automatic.txt
-python -m backend.app.calibration --confirm-epoch67
+$env:AUTOMATIC_MODEL="sface"
 python -m uvicorn backend.app.main:app --env-file backend/.env --host 127.0.0.1 --port 8000
 ```
 
-Use --confirm-epoch67 only if resnet15/official_results/resnet50_pilot_matched_100 contains the original gallery, mated and unmated feature arrays from those exact weights. If uncertain, substitute `python -m backend.app.calibration --extract` to run the existing extractor with epoch 67 on the local QMUL-SurvFace dataset in a temporary directory. This takes longer. The new tab uses a checkpoint-bound pilot profile independent of the experimental MINIMUM_SIMILARITY setting.
+SFace uses OpenCV's local recognition model and checks its SHA-256 before loading it. The first run may download SFace and YuNet. The original ResNet checkpoint is only required by the ResNet route. To keep SFace selected after reopening PowerShell, set `AUTOMATIC_MODEL=sface` in backend/.env. The legacy failed epoch-67 pilot with an existing SFace comparison also routes unverified searches to SFace. Passing ResNet profiles and the separate manual and experimental workflows are preserved.
 
 In another PowerShell window from the project root run
 
@@ -25,7 +25,24 @@ node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173 --strictPort
 
 Open http://127.0.0.1:5173 and authenticate. Use a clear single-face JPG, PNG or WebP. Select MP4, WebM, MKV, MOV or AVI and choose how many frames per minute to inspect. Denser sampling can catch shorter appearances and increases processing time, disk use and opportunities for false alarms. RetinaFace may need to download its weights on first use.
 
-## Investigate a missed appearance
+## SFace search and verification
+
+The default scan checks two timestamps per minute. For each promising comparison it examines nearby footage up to 1.5 seconds before and after, merging overlapping intervals. This keeps the two initial checks separate from the extra verification work. A short recording of up to one minute without a supported candidate gets a denser retry. On a longer recording, use Adaptive scan for additional coverage. Sparse scans can miss a brief appearance entirely. To check every decoded frame, enable Adaptive scan and Every frame on retry. In SFace mode this setting uses a single sequential pass over every frame.
+
+The reference and candidate share OpenCV five-landmark alignment and 112-pixel BGR inputs. The encoder averages unit embeddings for the aligned face and its reflection, then normalizes the resulting 128-dimensional vector. OpenCV's [SFace screening value on LFW](https://docs.opencv.org/4.x/d0/dd4/tutorial_dnn_face.html) of 0.363 can schedule closer inspection. It cannot put a photo in the gallery. Each displayed crop needs a unique eligible face at least 32 pixels across, a cosine score of at least 0.50 against the query, and a second frame within 1.5 seconds consistent in motion and appearance. Both frames must qualify against the reference and each other. These are review criteria. There is no CCTV-validated probability of identity. The older SFace pilot used resized crops without alignment, so its rates do not represent this pipeline.
+
+A sparse search with no supported candidate reports **No Reliable Match Found**. **PERSON NOT FOUND · All frames checked** means the complete pass finished and no eligible comparison reached even the screening score. Missed detections remain possible. Insufficient face detail, ambiguity and processing failures have separate outcomes.
+
+Run the opt-in test with the repository's actual video, reference panel and negative control from the project root. It verifies the selected time interval and position independently of similarity. It does not train a model or save subject images to the repository.
+
+```powershell
+python -m backend.tests.cctv_regression
+python -m backend.tests.cctv_regression --all-frames
+```
+
+## ResNet search and investigation
+
+Use `python -m backend.app.calibration --confirm-epoch67` only with pilot features made from the same weights. Use `--extract` to re-extract pilot features. These commands apply only to the original ResNet workflow.
 
 The default search samples twice per minute, keeps the five best qualifying frames and skips automatic retries. For indexed recordings with a known duration, the scanner seeks near the midpoint of each half-minute and decodes forward to the sample. It also divides a short final minute into equal slots. A 24-second clip has targets at 6 and 18 seconds. The displayed times come from decoded timestamps relative to the first video frame. Sparse sample numbers are positions in the sampling schedule. If duration is unavailable, the scanner streams forward from the first frame at the selected interval.
 
@@ -75,7 +92,7 @@ Choose 1–100 top frames (default 5). The gallery accepts a frame only when one
 
 Run the UI and API on the same computer using the loopback addresses above. The browser sends the complete recording to the local API before processing. Allow free space for both the multipart temporary file and the working copy, plus extracted frames. The default MAX_CCTV_VIDEO_BYTES limit is 200 GiB. One or two samples per minute use keyframe seeking when stream metadata permits. Denser and adaptive scans decode sequentially. Sampled frames are grouped into bounded chunks of up to four, smaller at high resolutions or sparse sampling rates. Up to two worker threads compare chunks concurrently and merge in recording order. Set CCTV_CHUNK_WORKERS=1 in backend/.env and restart if memory is tight or the GPU is saturated. Each API process runs one automatic job at a time.
 
-When the saved SFace comparison contains the failed epoch-67 pilot, the optional unverified review uses the 0.50 diagnostic cutoff after acknowledgement. It shows possible candidates or an inconclusive outcome. It cannot confirm presence or absence. The following calibrated outcomes apply only to searches with a passing profile.
+The unverified path requires acknowledgement. A candidate is a prompt for review. Neither identity nor absence can be established from a cosine score alone.
 
 Time groups indicate nearby retained frames. Scores are cosine similarities, not identity probabilities. Independently verify candidates. Confirm sighting changes only the displayed status for the selected frame in this session.
 
@@ -124,4 +141,4 @@ The command caches the new pilot and writes contrastive-comparison.json under th
 
 ## Fast scan
 
-In unverified review, Fast scan defaults to the OpenCV YuNet 2023mar model for both reference and recording. The first run downloads a SHA-256 checked 233 KB model from OpenCV Zoo to the local data folder. No recording or photo goes to the model host. Landmarks are mapped back to the original for alignment and original frames are retained. Small faces may be missed. Turn Fast scan off to use RetinaFace. YuNet detection runs on CPU. ResNet uses CUDA when available. The API caps OpenCV threads at two after enabling Fast scan to limit contention. Server time includes setup, processing and queue wait but excludes upload and browser rendering. The pilot results do not measure this detector.
+In unverified review, Fast scan defaults to the OpenCV YuNet 2023mar model for both reference and recording. The first run downloads a SHA-256 checked 233 KB model from OpenCV Zoo to the local data folder. No recording or photo goes to the model host. Landmarks are mapped back to the original for alignment and original frames are retained. Small faces may be missed. Turn Fast scan off to use RetinaFace. YuNet detection runs on CPU. SFace uses OpenCV on CPU. ResNet uses CUDA when available. The API caps OpenCV threads at two after enabling Fast scan to limit contention. Server time includes setup, processing and queue wait but excludes upload and browser rendering. The pilot results do not measure this detector.

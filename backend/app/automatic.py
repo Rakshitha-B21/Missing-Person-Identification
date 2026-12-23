@@ -104,6 +104,7 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
     counters = dict(samples=0, detected=0, rejected=0, usable=0, limited=0,
                     qualified=0, ambiguous=0, chunks=0, extra_samples=0)
     best_score = None
+    temporal = getattr(encode, "temporal", False)
 
     def compare(batch, extra):
         images = [frame.to_image() for _, _, frame in batch]
@@ -127,11 +128,11 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
                             qualifies=not limited and score >= threshold)
                 faces.append(item)
                 if item["qualifies"]:
-                    candidates.append((item, face, rgb))
+                    candidates.append((item, face, rgb, vector))
             # Never break a tie between different people by picking a higher score.
             ambiguous = len(candidates) > 1
             if ambiguous:
-                for item, _, _ in candidates:
+                for item, *_ in candidates:
                     item["qualifies"] = False
             trace = dict(frame=number, seconds=seconds, detected=group.detected,
                          rejected=group.rejected, extra=extra, faces=faces, ambiguous=ambiguous)
@@ -151,18 +152,23 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
                     max_score=best_score, reference_quality=reference, **counters)
 
     with (directory / "samples.jsonl").open("w", encoding="utf-8") as audit:
-        for extra in (False, True):
+        for extra in ((False,) if temporal else (False, True)):
             if extra and (not adaptive or counters["qualified"]):
                 break
             stage = "Checking skipped timestamps" if extra else "Ranking sampled frames"
             update(stage=stage, pass_number=2 if extra else 1, **grouped())
-            for batch, duration in batches(video, fpm, compare, extra, exhaustive=exhaustive, adaptive=adaptive):
+            if temporal:
+                from .sface import verified_batches
+                chunks = verified_batches(video, fpm, compare, threshold, adaptive, exhaustive)
+            else:
+                chunks = batches(video, fpm, compare, extra, exhaustive=exhaustive, adaptive=adaptive)
+            for batch, duration in chunks:
                 retired = []
                 for trace, best in batch:
                     audit.write(json.dumps(trace, allow_nan=False) + "\n")
                     number, seconds = trace["frame"], trace["seconds"]
                     counters["samples"] += 1
-                    counters["extra_samples"] += int(extra)
+                    counters["extra_samples"] += int(trace["extra"])
                     counters["detected"] += trace["detected"]
                     counters["rejected"] += trace["rejected"]
                     counters["usable"] += len(trace["faces"])
@@ -173,7 +179,7 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
                             best_score = row["score"]
                     if best is None:
                         continue
-                    item, face, rgb = best
+                    item, face, rgb, _ = best
                     score = item["score"]
                     counters["qualified"] += 1
                     if len(records) == top_k and (score, -seconds) <= (
@@ -181,14 +187,16 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
                         continue
                     rgb.save(directory / f"frame-{number}.png", compress_level=2)
                     face.save(directory / f"crop-{number}.jpg", quality=95)
-                    records.append(dict(item, frame=number, seconds=seconds, extra=extra,
+                    records.append(dict(item, frame=number, seconds=seconds, extra=trace["extra"],
                                         comparisons=trace["faces"]))
                     records.sort(key=lambda row: (-row["score"], row["seconds"]))
                     if len(records) > top_k:
                         retired.append(records.pop()["frame"])
                 audit.flush()
                 counters["chunks"] += 1
-                update(stage=stage, seconds=seconds, duration=duration, pass_number=2 if extra else 1,
+                checking = temporal and not trace.get("probe")
+                update(stage="Verifying nearby faces" if checking else stage,
+                       seconds=seconds, duration=duration, pass_number=2 if trace["extra"] else 1,
                        **grouped())
                 for number in retired:
                     for name in (f"frame-{number}.png", f"crop-{number}.jpg"):
@@ -204,7 +212,13 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
         outcome = "no_faces"
     else:
         outcome = "not_found"
-    return dict(outcome=outcome, **grouped())
+    # A sparse miss must never be presented as a video-wide negative.
+    fully_checked = bool(temporal and exhaustive)
+    if temporal and outcome == "not_found":
+        from .sface import SCREEN
+        if not fully_checked or best_score is None or best_score >= SCREEN:
+            outcome = "no_candidates"
+    return dict(outcome=outcome, fully_checked=fully_checked, **grouped())
 
 
 def routes(api):
@@ -215,10 +229,17 @@ def routes(api):
     live = {}
     live_lock = threading.Lock()
 
+    def sface_config(allow_review):
+        if not allow_review:
+            raise HTTPException(409, "SFace requires unverified review acknowledgement.")
+        return api.DATA_ROOT / "sface-2021dec.onnx", .5, {"engine": "sface"}
+
     def config(allow_review=False):
         choice = os.environ.get("AUTOMATIC_MODEL", "epoch67")
+        if choice == "sface":
+            return sface_config(allow_review)
         if choice not in {"epoch67", "metric", "contrastive"}:
-            raise HTTPException(409, "AUTOMATIC_MODEL must be epoch67, metric or contrastive.")
+            raise HTTPException(409, "AUTOMATIC_MODEL must be epoch67, metric, contrastive or sface.")
         path = ROOT / "checkpoints" / f"resnet50_{choice}.pth"
         try:
             return path, profile(api.DATA_ROOT, path), None
@@ -243,7 +264,8 @@ def routes(api):
                 raise HTTPException(409, "Review profile does not match the selected checkpoint or validation data.")
             # Only use the saved diagnostic row for opt-in, unverified review.
             try:
-                report = json.loads((api.DATA_ROOT / "sface-comparison.json").read_text(encoding="utf-8"))["epoch67"]
+                comparison = json.loads((api.DATA_ROOT / "sface-comparison.json").read_text(encoding="utf-8"))
+                report = comparison["epoch67"]
                 if report["usable"] is not False:
                     raise failure
                 row = next(r for r in report["pilot_only"] if r["cutoff"] == .5)
@@ -251,6 +273,8 @@ def routes(api):
                     raise failure
             except (OSError, ValueError, TypeError, KeyError, StopIteration):
                 raise failure
+            if "sface" in comparison:
+                return sface_config(allow_review)
             return path, .5, row
 
     @router.get("/availability")
@@ -278,12 +302,19 @@ def routes(api):
                     live[folder.name] = info.copy()
         try:
             with worker:
-                update(status="processing", stage="Loading detector and ResNet")
+                is_sface = path.name == "sface-2021dec.onnx"
+                update(status="processing", stage="Loading face detector and recognition model")
+                if is_sface:
+                    from .compare_sface import SHA, weights
+                    try:
+                        weights(api.DATA_ROOT)
+                    except (OSError, ValueError) as exc:
+                        raise InvalidMedia("Could not load verified OpenCV SFace weights. Check the model cache and connection.") from exc
                 stat = path.stat()
                 fingerprint = checkpoint_hash(path, stat.st_size, stat.st_mtime_ns)
-                expected = os.getenv("EXPECTED_CHECKPOINT_SHA256", "").strip().lower()
+                expected = SHA if is_sface else os.getenv("EXPECTED_CHECKPOINT_SHA256", "").strip().lower()
                 if expected and expected != fingerprint:
-                    raise InvalidMedia("Selected checkpoint differs from EXPECTED_CHECKPOINT_SHA256. Check model selection.")
+                    raise InvalidMedia("Selected model failed its SHA-256 check. Check model selection.")
                 current_path, current_threshold, current_review = config(allow_review=info["review_only"])
                 if (current_path != path or current_threshold != info["threshold"] or
                         (current_review is not None) != info["review_only"]):
@@ -291,10 +322,11 @@ def routes(api):
                 encode = encoder(path, (stat.st_size, stat.st_mtime_ns, fingerprint),
                                  api.DATA_ROOT if info["quick"] else None)
                 update(stage="Checking reference", model=path.name, sha256=fingerprint,
+                       embedding="SFace · 128 dimensions" if is_sface else "ResNet-50 · 512 dimensions",
                        device=str(getattr(encode, "device", "unknown")), setup_seconds=round(time.monotonic()-started, 2))
                 result = analyze(folder, video, encode, info["threshold"], info["fpm"], update, info["top_k"],
                                  info["adaptive"], info["exhaustive"])
-                if info["review_only"] and result["outcome"] == "not_found":
+                if info["review_only"] and not result.get("fully_checked") and result["outcome"] == "not_found":
                     result["outcome"] = "no_candidates"
                 update(status="completed", device=str(getattr(encode, "device", "unknown")), **result)
         except Exception as exc:
@@ -323,7 +355,7 @@ def routes(api):
     @router.post("", status_code=202)
     async def start(tasks: BackgroundTasks, query_image: UploadFile = File(...),
                     video: UploadFile = File(...), fpm: int = Query(2), review_only: bool = Query(False),
-                    top_k: int = Query(5, ge=1, le=100), quick: bool = Query(False),
+                    top_k: int = Query(5, ge=1, le=100), quick: bool | None = Query(None),
                     adaptive: bool = Query(False),
                     exhaustive: bool = Query(False)):
         if quick and not review_only:
@@ -333,6 +365,8 @@ def routes(api):
         path, threshold, pilot = config(allow_review=review_only)
         if review_only and pilot is None:
             raise HTTPException(409, "Search configuration changed. Refresh before starting.")
+        if quick is None:
+            quick = bool(pilot and pilot.get("engine") == "sface")
         folder = base / uuid.uuid4().hex
         folder.mkdir(mode=0o700, parents=True)
         source = folder / "recording"

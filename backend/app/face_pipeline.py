@@ -37,12 +37,13 @@ def cosine(left, right):
 
 
 class FacePipeline:
-    def __init__(self, checkpoint, quick_base):
+    minimum_size = 16
+
+    def init_detector(self, quick_base):
         if str(ROOT) not in sys.path:
             sys.path.insert(0, str(ROOT))
-        import torch
-        from run_missing_person_search import load_model, load_retinaface_functions, build_transform
         if quick_base is None:
+            from run_missing_person_search import load_retinaface_functions
             self.detect, _, self.crop, _, self.align = load_retinaface_functions()
             self.detail = self.detect
         else:
@@ -55,6 +56,11 @@ class FacePipeline:
                 self.detail = build_detector(quick_base, max_side=1280)
             except (OSError, ValueError, AttributeError) as exc:
                 raise InvalidMedia("Could not load YuNet. Check your connection or turn off Fast scan.") from exc
+
+    def __init__(self, checkpoint, quick_base):
+        import torch
+        self.init_detector(quick_base)
+        from run_missing_person_search import load_model, build_transform
         self.transform = build_transform()
         self.lock = threading.Lock()
         try:
@@ -75,11 +81,13 @@ class FacePipeline:
         torch.cuda.empty_cache()
         log.warning("CUDA memory exhausted. Continuing on CPU.")
 
+    def align_detection(self, bgr, face):
+        return self.align(bgr, face.landmarks, output_size=112)
+
     def prepare(self, image, detail=False, reference=False):
         import cv2
         import numpy as np
         from PIL import Image
-        from run_missing_person_search import extract_face_crop
         bgr = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
         detect = self.detail if detail else self.detect
         faces = detect(bgr, .8)
@@ -100,13 +108,14 @@ class FacePipeline:
         for face in faces:
             x, y, right, bottom = map(int, face.bounding_box)
             size = min(right-x, bottom-y)
-            if size < 16 or (reference and size < 32):
+            if size < self.minimum_size or (reference and size < 32):
                 continue
-            aligned = self.align(bgr, face.landmarks, output_size=112)
+            aligned = self.align_detection(bgr, face)
             fallback = aligned is None
             if fallback:
                 if size < 32:
                     continue
+                from run_missing_person_search import extract_face_crop
                 aligned = extract_face_crop(bgr, face, self.crop, self.align, .30, .30)
             if aligned is None or not aligned.size:
                 continue
@@ -152,4 +161,7 @@ class FacePipeline:
 
 @lru_cache(maxsize=1)
 def encoder(checkpoint, signature, quick_base=None):
+    if checkpoint.name == "sface-2021dec.onnx":
+        from .sface import SFacePipeline
+        return SFacePipeline(checkpoint, quick_base)
     return FacePipeline(checkpoint, quick_base)
