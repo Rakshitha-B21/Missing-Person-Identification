@@ -79,6 +79,12 @@ Time groups indicate adjacent detections, not unique individuals. Scores are cos
 
 Automatic jobs use MISSING_PERSON_DATA (default backend/data) under automatic/<job-id>. Source uploads are removed after processing. Reference previews, candidate PNGs, crop JPGs and job.json remain on disk until removed. Restrict access to this folder, follow your retention policy and clean up interrupted jobs. Signing out does not delete server files. Download needed evidence before leaving the session.
 
+### Windows file locks during automatic searches
+
+Run a single Uvicorn process. The API serves live progress from memory and keeps a pending.json marker to detect interrupted searches. It saves job.json once when processing ends, with short retries for temporary file locks. A persistent save failure reports a storage error. After updating the backend, restart it and submit any failed search again.
+
+If Windows still denies access, check that your account can write to the data directory and that the drive has space. Use a private, unsynced directory for sensitive recordings. Changing MISSING_PERSON_DATA also changes where the API looks for the existing calibration files and detector weights.
+
 ## Regression checks
 
 Install backend/requirements-dev.txt, automatic dependencies, frontend packages, FFmpeg and Playwright Chromium. Run from the root.

@@ -94,6 +94,69 @@ class AutomaticTests(unittest.TestCase):
             self.assertEqual(self.client.get(url, headers=self.auth).status_code, 200)
         self.assertEqual(self.client.get(self.job + "/job.json", headers=self.auth).status_code, 404)
 
+    def test_progress_polling_and_temporary_windows_lock(self):
+        analyze, replace = automatic.analyze, Path.replace
+        snapshots, writes = [], []
+
+        def monitor(folder, video, encode, threshold, fpm, update, *args):
+            def progress(**fields):
+                update(**fields)
+                url = self.url + "/" + folder.name
+                self.assertFalse((folder / "job.json").exists())
+                self.assertEqual(self.client.get(url).status_code, 401)
+                live = self.client.get(url, headers=self.auth).json()
+                self.assertEqual(live["status"], "processing")
+                self.assertEqual(live["samples"], fields["samples"])
+                snapshots.append(live["samples"])
+                if live["frames"]:
+                    self.assertEqual(self.client.get(url + "/frame-1.png", headers=self.auth).status_code, 200)
+            return analyze(folder, video, encode, threshold, fpm, progress, *args)
+
+        def locked(source, target):
+            if source.name == "job.json.tmp":
+                writes.append(json.loads(source.read_text(encoding="utf-8"))["status"])
+                if len(writes) <= 2:
+                    raise PermissionError("[WinError 5] Access is denied")
+            return replace(source, target)
+
+        with patch.object(automatic, "analyze", monitor), patch.object(Path, "replace", locked):
+            result = self.submit(self.clip(), [[1, 0]] * 3)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["qualified"], 3)
+        self.assertIn(1, snapshots)
+        self.assertEqual(snapshots[-1], 3)
+        self.assertEqual(writes, ["completed"] * 3)
+        folder = self.root / "automatic" / result["id"]
+        self.assertEqual(json.loads((folder / "job.json").read_text()), result)
+        for name in ("pending.json", "job.json.tmp", "reference", "recording"):
+            self.assertFalse((folder / name).exists())
+
+    def test_persistent_lock_does_not_publish_a_result_or_leave_a_running_job(self):
+        with patch.object(Path, "replace", side_effect=PermissionError("private/file")), \
+                self.assertLogs("uvicorn.error", level="ERROR"):
+            result = self.submit(self.clip(), [[1, 0]] * 3)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("permissions", result["error"])
+        self.assertNotIn("private/file", str(result))
+        self.assertNotIn("outcome", result)
+        self.assertEqual(self.client.get(self.job + "/frame-1.png", headers=self.auth).status_code, 404)
+        folder = self.root / "automatic" / result["id"]
+        for name in ("job.json.tmp", "reference", "recording"):
+            self.assertFalse((folder / name).exists())
+
+    def test_interrupted_and_legacy_jobs(self):
+        for index, name in enumerate(("pending.json", "job.json")):
+            folder = self.root / "automatic" / f"{index:032x}"
+            folder.mkdir(parents=True)
+            (folder / name).write_text(json.dumps(dict(instance="old", status="queued")))
+            result = self.client.get(self.url + "/" + folder.name, headers=self.auth).json()
+            self.assertEqual(result["status"], "failed")
+            self.assertIn("restart", result["error"])
+
+    def test_error_message_does_not_return_raw_exception(self):
+        self.assertEqual(automatic.failure_message(RuntimeError("private/file"), "Checking reference"),
+                         "Checking reference failed (RuntimeError). Check the Uvicorn terminal for details.")
+
     def test_distinct_outcomes(self):
         clip = self.clip()
         result = self.submit(clip, [[0, 1]] * 3)
@@ -101,7 +164,9 @@ class AutomaticTests(unittest.TestCase):
         self.assertEqual(result["frames"], [])
         self.assertEqual(self.submit(clip, [None] * 3)["outcome"], "no_faces")
         self.assertEqual(self.submit(clip, [[1, 0], None, [1, 0]])["groups"], 2)
-        for bad in [self.submit(b"invalid", []), self.submit(clip, [], b"invalid")]:
+        invalid = self.submit(b"invalid", [])
+        self.assertIn("video decoder", invalid["error"])
+        for bad in [invalid, self.submit(clip, [], b"invalid")]:
             self.assertEqual(bad["status"], "failed")
             self.assertNotIn("outcome", bad)
 

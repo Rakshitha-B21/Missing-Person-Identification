@@ -19,6 +19,31 @@ from .recording import batches
 log = logging.getLogger("uvicorn.error")
 worker = threading.Lock()
 instance = uuid.uuid4().hex
+STORAGE_ERROR = ("Could not save the search. Check free space and folder permissions. "
+                 "If the project is in OneDrive, pause sync briefly and retry.")
+
+
+def retry_locked(operation, *args, **kwargs):
+    # A scanner or sync client may briefly hold even a newly created .tmp file.
+    for delay in (.025, .05, .1, .2, .4, .8):
+        try:
+            return operation(*args, **kwargs)
+        except PermissionError:
+            time.sleep(delay)
+    return operation(*args, **kwargs)
+
+
+def failure_message(exc, stage):
+    if isinstance(exc, InvalidMedia):
+        return str(exc)
+    if isinstance(exc, PermissionError):
+        return STORAGE_ERROR
+    if isinstance(exc, ImportError):
+        return "Missing model or video libraries. Install the automatic detection requirements."
+    if type(exc).__module__.startswith("av."):
+        return "The video decoder failed. Check the recording or export a new H.264 MP4."
+    # Keep raw exception text, credentials and local paths out of API responses.
+    return f"{stage} failed ({type(exc).__name__}). Check the Uvicorn terminal for details."
 
 
 @lru_cache(maxsize=1)
@@ -127,6 +152,7 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive
             if extra and (not adaptive or counters["qualified"]):
                 break
             stage = "Checking skipped timestamps" if extra else "Ranking sampled frames"
+            update(stage=stage, pass_number=2 if extra else 1, **grouped())
             for batch, duration in batches(video, fpm, compare, extra, exhaustive=exhaustive):
                 retired = []
                 for trace, best in batch:
@@ -173,6 +199,10 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive
 def routes(api):
     base = api.DATA_ROOT / "automatic"
     router = APIRouter(prefix="/api/automatic", dependencies=[Depends(api.require_admin)])
+    # Only queued or running jobs need live state. Polling and frame requests must
+    # never open the destination of a concurrent Windows file replacement.
+    live = {}
+    live_lock = threading.Lock()
 
     def config(allow_review=False):
         choice = os.environ.get("AUTOMATIC_MODEL", "epoch67")
@@ -231,7 +261,10 @@ def routes(api):
         def update(**fields):
             fields["runtime"] = round(time.monotonic() - started, 2)
             info.update(fields)
-            api.write_job(folder, info)
+            if info["status"] == "processing":
+                # grouped() already produces a new list with copied frame records.
+                with live_lock:
+                    live[folder.name] = info.copy()
         try:
             with worker:
                 update(status="processing", stage="Loading detector and ResNet")
@@ -255,15 +288,26 @@ def routes(api):
                 update(status="completed", device=str(getattr(encode, "device", "unknown")), **result)
         except Exception as exc:
             log.exception("Automatic job %s failed", folder.name)
-            message = "Processing failed. Check the recording, model dependencies and server log."
-            if isinstance(exc, InvalidMedia):
-                message = str(exc)
-            elif isinstance(exc, ImportError):
-                message = "Missing model or video libraries. Install the automatic detection requirements."
-            update(status="failed", error=message)
+            update(status="failed", error=failure_message(exc, info.get("stage", "Search")))
         finally:
-            video.unlink(missing_ok=True)
-            (folder / "reference").unlink(missing_ok=True)
+            cleanup = [video, folder / "reference"]
+            try:
+                if info["status"] in {"completed", "failed"}:
+                    retry_locked(api.write_job, folder, info)
+                    cleanup.append(folder / "pending.json")
+            except OSError:
+                # The pending marker lets the API report a failed save even
+                # when the directory can no longer be written to.
+                log.exception("Could not save automatic job %s", folder.name)
+                cleanup.append(folder / "job.json.tmp")
+            finally:
+                with live_lock:
+                    live.pop(folder.name, None)
+                for item in cleanup:
+                    try:
+                        retry_locked(item.unlink, missing_ok=True)
+                    except OSError:
+                        log.exception("Could not remove temporary file for %s", folder.name)
 
     @router.post("", status_code=202)
     async def start(tasks: BackgroundTasks, query_image: UploadFile = File(...),
@@ -288,8 +332,12 @@ def routes(api):
                         threshold=threshold, fpm=fpm, quick=quick, top_k=top_k,
                         adaptive=adaptive or exhaustive, diagnostics=diagnostics, exhaustive=exhaustive,
                         samples=0, review_only=review_only)
-            api.write_job(folder, info)
+            # A separate restart marker keeps job.json write-once. Nothing
+            # reads this marker during a live scan.
+            (folder / "pending.json").write_text(json.dumps(info), encoding="utf-8")
             tasks.add_task(run, folder, source, path, info.copy())
+            with live_lock:
+                live[folder.name] = info.copy()
             return info
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)
@@ -299,10 +347,21 @@ def routes(api):
         if not re.fullmatch("[a-f0-9]{32}", job_id):
             raise HTTPException(404, "Unknown search.")
         folder = base / job_id
-        try:
-            return folder, json.loads((folder / "job.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raise HTTPException(404, "Unknown search.")
+        with live_lock:
+            snapshot = live.get(job_id)
+        if snapshot is not None:
+            return folder, snapshot
+        for name in ("job.json", "pending.json"):
+            try:
+                record = json.loads(retry_locked((folder / name).read_text, encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                raise HTTPException(503, "Search status temporarily locked. Retry status.")
+            if name == "pending.json" and record.get("instance") == instance:
+                record.update(status="failed", error=STORAGE_ERROR)
+            return folder, record
+        raise HTTPException(404, "Unknown search.")
 
     @router.get("/{job_id}")
     def status(job_id: str, response: Response):
