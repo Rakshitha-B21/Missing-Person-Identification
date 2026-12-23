@@ -84,10 +84,16 @@ class FacePipeline:
         detect = self.detail if detail else self.detect
         faces = detect(bgr, .8)
         # Adjust contrast only for locating landmarks, never for the embedding.
-        if not faces and (detail or reference):
+        def can_align(face):
+            x, y, right, bottom = face.bounding_box
+            return bool(face.landmarks) and min(right - x, bottom - y) >= 32
+
+        if (detail or reference) and len(faces) <= 1 and not any(map(can_align, faces)):
             lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
             lab[:, :, 0] = cv2.createCLAHE(clipLimit=2.).apply(lab[:, :, 0])
-            faces = self.detail(cv2.cvtColor(lab, cv2.COLOR_LAB2BGR), .8)
+            retry = self.detail(cv2.cvtColor(lab, cv2.COLOR_LAB2BGR), .8)
+            if not faces or any(map(can_align, retry)):
+                faces = retry
         if reference and len(faces) != 1:
             raise InvalidMedia("Choose a reference with exactly one clear face.")
         crops = []
@@ -141,7 +147,7 @@ class FacePipeline:
         return groups
 
     def __call__(self, image, reference=False):
-        return self.batch([image], reference=reference)[0].rows
+        return self.batch([image], detail=True, reference=reference)[0].rows
 
 
 @lru_cache(maxsize=1)

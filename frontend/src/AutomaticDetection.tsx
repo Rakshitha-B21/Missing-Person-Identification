@@ -5,7 +5,7 @@ import "./automatic.css";
 type Headers = {"X-Admin-Key":string};
 type Comparison = {score:number;limited?:boolean;qualifies?:boolean;aligned?:boolean;size?:number;box?:number[]}
 type Frame = Comparison & {comparisons?:Comparison[];extra?:boolean;frame:number;seconds:number;score:number;group:number};
-type Job = {model?:string;device?:string;sha256?:string;detected?:number;limited?:number;rejected?:number;
+type Job = {fpm:number;adaptive?:boolean;ambiguous?:number;model?:string;device?:string;sha256?:string;detected?:number;limited?:number;rejected?:number;
   max_score?:number;extra_samples?:number;pass_number?:number;reference_quality?:Comparison;quick?:boolean;runtime?:number;setup_seconds?:number;chunks?:number;qualified?:number;usable?:number;top_k?:number;review_only?:boolean;id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
   threshold:number;samples:number;seconds?:number;duration?:number;groups?:number;frames?:Frame[]};
 
@@ -78,7 +78,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
   const [photo,setPhoto]=useState<File>();
   const [video,setVideo]=useState<File>();
   const [preview,setPreview]=useState("");
-  const [fpm,setFpm]=useState(60);
+  const [fpm,setFpm]=useState(2);
   const [recall,setRecall]=useState<number>();
   const [pilot,setPilot]=useState<{review_only?:boolean;genuine_accept_rate:number;false_accept_rate:number}>();
   const [agreed,setAgreed]=useState(false);
@@ -87,11 +87,10 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
   const [problem,setProblem]=useState("");
   const [job,setJob]=useState<Job>();
   const [sending,setSending]=useState(false);
-  const [quick,setQuick]=useState(false);
-  const [adaptive,setAdaptive]=useState(true);
+  const [quick,setQuick]=useState(true);
+  const [adaptive,setAdaptive]=useState(false);
   const [exhaustive,setExhaustive]=useState(false);
-  const [details,setDetails]=useState(true);
-  const [limit,setLimit]=useState(25);
+  const [limit,setLimit]=useState(5);
   const [page,setPage]=useState(0);
   const [confirmed,confirmFrame]=useState<number>();
   const [poll,recheck]=useState(0);
@@ -141,14 +140,15 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
     const body=new FormData();body.append("query_image",photo);body.append("video",video);
     setSending(true);setProblem("");setJob(undefined);setPage(0);confirmFrame(undefined);
     try{
-      const r=await fetch(endpoint+"?fpm="+fpm+"&top_k="+limit+"&adaptive="+adaptive+"&exhaustive="+(adaptive&&exhaustive)+"&diagnostics="+details+(pilot?"&review_only=true&quick="+quick:""),{method:"POST",headers,body});
+      const r=await fetch(endpoint+"?fpm="+fpm+"&top_k="+limit+"&adaptive="+adaptive+"&exhaustive="+(adaptive&&exhaustive)+(pilot?"&review_only=true&quick="+quick:""),{method:"POST",headers,body});
       const result=await r.json();
       if(!r.ok)throw Error(typeof result.detail==="string"?result.detail:"Check both files and retry.");
       setJob(result);
     }catch(e){setProblem(e instanceof Error?e.message:"Upload failed.")}
     finally{setSending(false)}
   }
-  const frames=job?.frames||[], url=endpoint+"/"+job?.id;
+  const frames=job?(job.frames||[]).filter(f=>f.qualifies&&!f.limited&&f.score>=job.threshold):[];
+  const url=endpoint+"/"+job?.id;
   const percent=job?.duration?Math.min(99,Math.floor(100*(job.seconds||0)/job.duration)):undefined;
   return <div className="auto-detect">
     <section className="panel">
@@ -161,22 +161,23 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
       </div>
       {pilot&&<div>
         <h3>Unverified candidate review</h3>
-        <label><input type="checkbox" checked={quick} disabled={!!active||sending} onChange={e=>setQuick(e.target.checked)}/> Fast scan · YuNet</label>
-        <p>YuNet uses a smaller image on the first pass. Turn it off to use RetinaFace. Original frames are preserved.</p>
         <p>No validated CCTV identification threshold. At similarity {threshold?.toFixed(4)}, the {pilot.review_only?"held-out pair check":"pilot"} accepted {(pilot.genuine_accept_rate*100).toFixed(2)}% of same-person pairs and {(pilot.false_accept_rate*100).toFixed(3)}% of different-person pairs. Missed detections and unrelated faces are possible.</p>
         <label><input type="checkbox" checked={agreed} disabled={!!active||sending} onChange={e=>setAgreed(e.target.checked)}/> I understand these frames cannot establish identity or absence.</label>
       </div>}
+      <details className="auto-report"><summary>Scan options</summary>
       <div className="auto-options">
+        {pilot&&<label><input type="checkbox" checked={quick} disabled={!!active||sending} onChange={e=>setQuick(e.target.checked)}/> Fast scan · YuNet
+          <small>Turn off to use RetinaFace.</small></label>}
         <label><input type="checkbox" checked={adaptive} disabled={!!active||sending} onChange={e=>setAdaptive(e.target.checked)}/> Adaptive scan
           <small>Retry if no frame qualifies. {exhaustive?"Check every skipped frame.":"Check up to "+(fpm*4)+" frames/min total."}</small></label>
         {adaptive&&<label><input type="checkbox" checked={exhaustive} disabled={!!active||sending} onChange={e=>setExhaustive(e.target.checked)}/> Every frame on retry
           <small>For short clips. Slower and may surface more false alarms.</small></label>}
-        <label><input type="checkbox" checked={details} disabled={!!active||sending} onChange={e=>setDetails(e.target.checked)}/> Include closest comparisons
-          <small>Use remaining gallery slots for low-detail or below-cutoff frames. These are not matches.</small></label>
       </div>
-      <div className="auto-row"><label>Frames per minute <select disabled={active||sending} value={fpm} onChange={e=>setFpm(Number(e.target.value))}>{[1,5,10,15,30,60,120].map(n=><option key={n}>{n}</option>)}</select></label>
+      </details>
+      <div className="auto-row"><label>Frames per minute <select disabled={active||sending} value={fpm} onChange={e=>setFpm(Number(e.target.value))}>{[1,2,5,10,15,30,60,120].map(n=><option key={n}>{n}</option>)}</select></label>
         <label>Top frames <input style={{width:76,padding:8}} type="number" min="1" max="100" value={limit||""} disabled={active||sending} onChange={e=>setLimit(Number(e.target.value))}/></label>
         <button className="primary" disabled={!Number.isInteger(limit)||limit<1||limit>100||!photo||!video||active||sending||!threshold||Boolean(pilot&&!agreed)} onClick={start}><Search size={16}/>{sending?"Uploading…":pilot?"Search for candidates":"Start Search"}</button></div>
+      {fpm<=2&&<p>Brief appearances can fall between samples. Increase the rate for short clips.</p>}
       {problem&&<div className="auto-row"><span role="alert" className="error">{problem}</span>
         <button className="secondary" onClick={()=>active?recheck(poll+1):retry(attempt+1)}>{active?"Retry status":"Check configuration"}</button></div>}
       {threshold && recall!==undefined && <p role="status">The model detected {(recall*100).toFixed(2)}% of same-person comparisons in the offline check. CCTV results may differ. Use Manual Review to check for missed appearances.</p>}
@@ -190,14 +191,17 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
       <div className="auto-summary"><Evidence url={url} headers={headers} name="query.jpg" alt="Reference"/>
       <div><h2>{active?"Provisional results · Search in progress":job.outcome==="review"?
         job.review_only?"Unverified candidate frames":confirmed?"PERSON FOUND · Reviewer confirmed":"Potential match · Review required":
-        job.outcome==="no_faces"?"Inconclusive · No usable faces":"No Reliable Match Found"}</h2>
+        job.outcome==="no_faces"?"Inconclusive · No usable faces":
+        job.outcome==="ambiguous"?"Inconclusive · Multiple possible faces":
+        job.outcome==="not_found"&&!job.review_only?"PERSON NOT FOUND · Sampled frames only":"No Reliable Match Found"}</h2>
+      {job.outcome==="ambiguous"&&<p>More than one face passed the cutoff in the same frame. Check the recording manually.</p>}
+      {!active&&!frames.length&&<p>The search cannot rule out a missed appearance. Try a denser scan or Manual Review.</p>}
       {job.outcome==="no_faces"&&<p>No face met the minimum image checks. Try a clearer recording.</p>}
       <p>{job.filename} · {job.samples} sampled frames ({job.extra_samples||0} adaptive) · {job.usable||0} face comparisons</p>
-      <p>Showing {frames.length} of {job.samples} sampled frames · {job.qualified||0} qualifying frames · {job.groups} displayed time groups</p>
-      <p>Highest cosine including limited faces {job.max_score==null?"unavailable":job.max_score.toFixed(4)} · Cutoff {job.threshold.toFixed(4)}. A cosine score is not a probability.</p>
-      {job.reference_quality?.limited&&<p role="alert">Reference alignment failed. All comparisons are limited. Try a different photo.</p>}
-      <p>Small faces and fallback crops cannot qualify. Inspection frames are not matches. A missed appearance is possible.</p>
+      {frames.length>0&&<p>Showing {frames.length} of {job.qualified} qualifying frames · {job.groups} displayed time groups</p>}
       <details className="auto-report"><summary>Processing details</summary>
+        <p>Highest cosine including limited faces {job.max_score==null?"unavailable":job.max_score.toFixed(4)} · Cutoff {job.threshold.toFixed(4)}. A cosine score is not a probability.</p>
+        <p>{job.ambiguous||0} frames excluded because several faces passed the cutoff.</p>
         <p>{job.quick?"YuNet fast scan":"RetinaFace"} · {job.runtime}s on server (setup {job.setup_seconds}s)</p>
         <p>{job.detected} boxes · {job.rejected} rejected · {job.limited} limited comparisons · {job.chunks} chunks</p>
         <p>{job.model} · ResNet-50 · 512 dimensions · {job.device}</p>
@@ -207,10 +211,10 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
       </details>
       {confirmed&&<button className="secondary" onClick={()=>confirmFrame(undefined)}>Undo confirmation for frame {confirmed}</button>}</div></div>
       <div className="auto-gallery">{frames.slice(page*12,page*12+12).map(f=><article key={f.frame}>
-        <small className="auto-badge">{confirmed===f.frame?"Reviewer confirmed":f.limited?"Limited detail · Inspection only":f.qualifies?"Unverified candidate":"Below cutoff · Inspection only"}</small>
+        <small className="auto-badge">{confirmed===f.frame?"Reviewer confirmed":"Unverified candidate"}</small>
         <div className="auto-images"><Evidence url={url} name={"frame-"+f.frame+".png"} headers={headers} alt="Full frame"/>
         <Evidence url={url} name={"crop-"+f.frame+".jpg"} headers={headers} alt="Face crop"/></div>
-        <b>{stamp(f.seconds)} · Frame {f.frame}</b><p>Group {f.group} · Cosine similarity {f.score.toFixed(4)}</p>
+        <b>{stamp(f.seconds)} · {job.fpm<=2&&!job.adaptive?"Sample":"Frame"} {f.frame}</b><p>Group {f.group} · Cosine similarity {f.score.toFixed(4)}</p>
         <details className="auto-report"><summary>{f.comparisons?.length||1} face comparison(s) · {f.extra?"Adaptive":"Initial"} pass</summary>
           {f.comparisons?.map((c,i)=><p key={i}>Face {i+1} · {c.score.toFixed(4)} · {c.size}px short edge · {c.aligned?"aligned":"fallback crop"} {c.box&&" · box "+c.box.join(", ")}</p>)}
         </details>

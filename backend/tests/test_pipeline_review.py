@@ -65,7 +65,7 @@ class PipelineChecks(unittest.TestCase):
             yield compare([(2 if extra else 1, .25 if extra else 0, View())], extra), 1.
         with patch.object(automatic, "batches", side_effect=mock_batches):
             return automatic.analyze(self.root, "", Embeddings(), .7, 60, lambda **kw:None,
-                                     top_k=1, adaptive=True, diagnostics=True)
+                                     top_k=1, adaptive=True)
 
     def test_compares_all_faces_and_keeps_limited_out_of_confirmation(self):
         result = self.exercise(True)
@@ -85,8 +85,33 @@ class PipelineChecks(unittest.TestCase):
     def test_no_qualification_and_early_stop(self):
         missed = self.exercise(False)
         self.assertEqual(missed["outcome"], "not_found")
-        self.assertFalse(missed["frames"][0]["qualifies"])
+        self.assertEqual(missed["frames"], [])
+        self.assertFalse(list(self.root.glob("crop-*")))
         self.assertEqual(self.exercise(True, True)["extra_samples"], 0)
+
+    def test_ambiguous_and_limited_only_frames_are_inconclusive(self):
+        def sample(video, fpm, compare, extra, **kwargs):
+            from types import SimpleNamespace
+            yield compare([(1, 0., SimpleNamespace(to_image=lambda:self.img))], False), 1.
+        for expected, faces in (
+            ("ambiguous", [([1.,0.], self.img), ([4.,3.], self.img)]),
+            ("no_faces", [([1.,0.], self.img, {"limited":True})]),
+        ):
+            def encode(image, reference=False):
+                return [([1.,0.], image)] if reference else faces
+            with patch.object(automatic, "batches", sample):
+                result = automatic.analyze(self.root, "", encode, .7, 2, lambda **kw:None)
+            self.assertEqual(result["outcome"], expected)
+            self.assertEqual(result["frames"], [])
+            self.assertFalse(list(self.root.glob("frame-*")))
+
+    def test_limited_reference_stops_before_scanning(self):
+        def unaligned(image, reference):
+            return [([1.,0.], image, {"limited":True})]
+        with patch.object(automatic, "batches") as stream:
+            with self.assertRaisesRegex(InvalidMedia, "align the reference"):
+                automatic.analyze(self.root, "", unaligned, .7, 2, lambda **kw:None)
+            stream.assert_not_called()
 
     def test_real_model_shared_transform_and_strict_loading(self):
         import torch

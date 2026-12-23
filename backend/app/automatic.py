@@ -83,7 +83,7 @@ def profile(base, checkpoint):
     raise HTTPException(409, "Epoch 67 requires a passing calibration profile. For a new pilot run python -m backend.app.verify_epoch67.")
 
 
-def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive=False, diagnostics=False, exhaustive=False):
+def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=False, exhaustive=False):
     from PIL import Image, ImageOps
     try:
         with Image.open(directory / "reference") as raw:
@@ -96,44 +96,47 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive
     if len(query) != 1:
         raise InvalidMedia("No usable reference face. Choose a closer, clearer photograph.")
     ref = query[0][0]
-    image.save(directory / "query.jpg", quality=95)
     reference = query[0][2] if len(query[0]) > 2 else {}
+    if reference.get("limited"):
+        raise InvalidMedia("Could not align the reference face. Choose a clear, front-facing photograph.")
+    image.save(directory / "query.jpg", quality=95)
     records = []
     counters = dict(samples=0, detected=0, rejected=0, usable=0, limited=0,
-                    qualified=0, chunks=0, extra_samples=0)
+                    qualified=0, ambiguous=0, chunks=0, extra_samples=0)
     best_score = None
 
     def compare(batch, extra):
         images = [frame.to_image() for _, _, frame in batch]
         if hasattr(encode, "batch"):
-            groups = encode.batch(images, detail=extra)
+            groups = encode.batch(images, detail=extra or fpm <= 2)
         else:
             groups = []
             for image in images:
                 rows = encode(image)
                 groups.append(Observations(rows, len(rows), 0))
         result = []
-        for (number, seconds, _), rgb, group in zip(batch, images, groups):
+        for (number, seconds, _), rgb, group in zip(batch, images, groups, strict=True):
             faces = []
-            best = None
+            candidates = []
             for row in group.rows:
                 vector, face = row[:2]
                 quality = row[2] if len(row) > 2 else {}
                 score = cosine(ref, vector)
-                limited = bool(quality.get("limited") or reference.get("limited"))
+                limited = bool(quality.get("limited"))
                 item = dict(quality, score=score, limited=limited,
                             qualifies=not limited and score >= threshold)
                 faces.append(item)
-                if best is None or priority(item) > priority(best[0]):
-                    best = (item, face, rgb)
+                if item["qualifies"]:
+                    candidates.append((item, face, rgb))
+            # Never break a tie between different people by picking a higher score.
+            ambiguous = len(candidates) > 1
+            if ambiguous:
+                for item, _, _ in candidates:
+                    item["qualifies"] = False
             trace = dict(frame=number, seconds=seconds, detected=group.detected,
-                         rejected=group.rejected, extra=extra, faces=faces)
-            result.append((trace, best))
+                         rejected=group.rejected, extra=extra, faces=faces, ambiguous=ambiguous)
+            result.append((trace, candidates[0] if len(candidates) == 1 else None))
         return result
-
-    def priority(item):
-        # Keep qualifying results first. Never boost a raw cosine score.
-        return item["qualifies"], item["score"]
 
     def grouped():
         timeline = sorted(records, key=lambda row: row["seconds"])
@@ -153,7 +156,7 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive
                 break
             stage = "Checking skipped timestamps" if extra else "Ranking sampled frames"
             update(stage=stage, pass_number=2 if extra else 1, **grouped())
-            for batch, duration in batches(video, fpm, compare, extra, exhaustive=exhaustive):
+            for batch, duration in batches(video, fpm, compare, extra, exhaustive=exhaustive, adaptive=adaptive):
                 retired = []
                 for trace, best in batch:
                     audit.write(json.dumps(trace, allow_nan=False) + "\n")
@@ -164,22 +167,23 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive
                     counters["rejected"] += trace["rejected"]
                     counters["usable"] += len(trace["faces"])
                     counters["limited"] += sum(row["limited"] for row in trace["faces"])
+                    counters["ambiguous"] += int(trace["ambiguous"])
+                    for row in trace["faces"]:
+                        if best_score is None or row["score"] > best_score:
+                            best_score = row["score"]
                     if best is None:
                         continue
                     item, face, rgb = best
                     score = item["score"]
-                    best_score = score if best_score is None else max(best_score, score)
-                    counters["qualified"] += int(item["qualifies"])
-                    if not item["qualifies"] and not diagnostics:
-                        continue
-                    if len(records) == top_k and (priority(item), -number) <= (
-                            priority(records[-1]), -records[-1]["frame"]):
+                    counters["qualified"] += 1
+                    if len(records) == top_k and (score, -seconds) <= (
+                            records[-1]["score"], -records[-1]["seconds"]):
                         continue
                     rgb.save(directory / f"frame-{number}.png", compress_level=2)
                     face.save(directory / f"crop-{number}.jpg", quality=95)
                     records.append(dict(item, frame=number, seconds=seconds, extra=extra,
                                         comparisons=trace["faces"]))
-                    records.sort(key=lambda row: (not row["qualifies"], -row["score"], row["frame"]))
+                    records.sort(key=lambda row: (-row["score"], row["seconds"]))
                     if len(records) > top_k:
                         retired.append(records.pop()["frame"])
                 audit.flush()
@@ -192,7 +196,14 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive
                             (directory / name).unlink(missing_ok=True)
                         except PermissionError:
                             log.warning("Frame still open during ranking: %s", name)
-    outcome = "review" if counters["qualified"] else "not_found" if counters["usable"] else "no_faces"
+    if counters["qualified"]:
+        outcome = "review"
+    elif counters["ambiguous"]:
+        outcome = "ambiguous"
+    elif counters["usable"] == counters["limited"]:
+        outcome = "no_faces"
+    else:
+        outcome = "not_found"
     return dict(outcome=outcome, **grouped())
 
 
@@ -282,7 +293,7 @@ def routes(api):
                 update(stage="Checking reference", model=path.name, sha256=fingerprint,
                        device=str(getattr(encode, "device", "unknown")), setup_seconds=round(time.monotonic()-started, 2))
                 result = analyze(folder, video, encode, info["threshold"], info["fpm"], update, info["top_k"],
-                                 info["adaptive"], info["diagnostics"], info["exhaustive"])
+                                 info["adaptive"], info["exhaustive"])
                 if info["review_only"] and result["outcome"] == "not_found":
                     result["outcome"] = "no_candidates"
                 update(status="completed", device=str(getattr(encode, "device", "unknown")), **result)
@@ -311,14 +322,14 @@ def routes(api):
 
     @router.post("", status_code=202)
     async def start(tasks: BackgroundTasks, query_image: UploadFile = File(...),
-                    video: UploadFile = File(...), fpm: int = Query(10), review_only: bool = Query(False),
-                    top_k: int = Query(25, ge=1, le=100), quick: bool = Query(False),
-                    adaptive: bool = Query(False), diagnostics: bool = Query(False),
+                    video: UploadFile = File(...), fpm: int = Query(2), review_only: bool = Query(False),
+                    top_k: int = Query(5, ge=1, le=100), quick: bool = Query(False),
+                    adaptive: bool = Query(False),
                     exhaustive: bool = Query(False)):
         if quick and not review_only:
             raise HTTPException(422, "Fast scan requires unverified candidate review.")
-        if fpm not in (1, 5, 10, 15, 30, 60, 120):
-            raise HTTPException(422, "Choose 1, 5, 10, 15, 30, 60 or 120 frames per minute.")
+        if fpm not in (1, 2, 5, 10, 15, 30, 60, 120):
+            raise HTTPException(422, "Choose 1, 2, 5, 10, 15, 30, 60 or 120 frames per minute.")
         path, threshold, pilot = config(allow_review=review_only)
         if review_only and pilot is None:
             raise HTTPException(409, "Search configuration changed. Refresh before starting.")
@@ -330,7 +341,7 @@ def routes(api):
             await api.save_upload(video, source, {".avi", ".mp4", ".mov", ".mkv", ".webm"}, api.MAX_VIDEO_BYTES)
             info = dict(id=folder.name, instance=instance, status="queued", filename=Path(video.filename.replace(chr(92), "/")).name,
                         threshold=threshold, fpm=fpm, quick=quick, top_k=top_k,
-                        adaptive=adaptive or exhaustive, diagnostics=diagnostics, exhaustive=exhaustive,
+                        adaptive=adaptive or exhaustive, exhaustive=exhaustive,
                         samples=0, review_only=review_only)
             # A separate restart marker keeps job.json write-once. Nothing
             # reads this marker during a live scan.

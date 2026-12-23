@@ -76,12 +76,39 @@ class AutomaticTests(unittest.TestCase):
                 self.assertTrue((self.root / f"frame-{item['frame']}.png").exists())
         result = automatic.analyze(self.root, video, controlled, 0., 1, progress, 3)
         self.assertEqual(result["samples"], 180)
-        self.assertEqual(result["groups"], 1)
+        times = sorted(row["seconds"] for row in result["frames"])
+        self.assertEqual(result["groups"], 1 + sum(b-a > 90 for a,b in zip(times,times[1:])))
+        samples = [json.loads(line)["seconds"] for line in (self.root / "samples.jsonl").read_text().splitlines()]
+        self.assertEqual(samples, list(range(30, 10800, 60)))
         self.assertLess(snapshots[0]["samples"], 180)
         self.assertEqual(snapshots[-1]["qualified"], 180)
         scores = [row["score"] for row in result["frames"]]
         self.assertEqual(scores, sorted(scores, reverse=True))
         self.assertEqual(len(list(self.root.glob("frame-*.png"))), 3)
+
+    def test_sparse_defaults_short_clip_and_no_low_score_images(self):
+        def mixed(image, reference=False):
+            return [(np.array([1., 0.] if reference else [0., 1.]), image)]
+        with patch.object(automatic, "encoder", return_value=mixed):
+            response = self.client.post(self.url + "?diagnostics=true", headers=self.auth, files={
+                "query_image": ("face.png", self.image), "video": ("cam.mp4", self.clip())})
+        self.assertEqual(response.status_code, 202)
+        job = self.client.get(self.url + "/" + response.json()["id"], headers=self.auth).json()
+        self.assertEqual((job["fpm"], job["top_k"], job["adaptive"]), (2, 5, False))
+        self.assertEqual((job["outcome"], job["samples"], job["extra_samples"]), ("not_found",2,0))
+        self.assertEqual(job["frames"], [])
+        folder = self.root / "automatic" / job["id"]
+        self.assertFalse(list(folder.glob("crop-*")) + list(folder.glob("frame-*")))
+        stamps = [json.loads(row)["seconds"] for row in (folder / "samples.jsonl").read_text().splitlines()]
+        self.assertEqual(stamps, [2.6, 7.6])
+
+    def test_seek_includes_last_partial_minute(self):
+        video = self.root / "video.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=64x48:rate=4", "-t", "145", "-g", "12", str(video)], check=True)
+        samples = [(idx, t) for rows, _ in automatic.batches(video, 2, lambda rows, _:rows)
+                   for idx, t, frame in rows]
+        self.assertEqual(samples, list(enumerate([15, 45, 75, 105, 126.25, 138.75], 1)))
 
     def test_gallery(self):
         result = self.submit(self.clip(), [[1, 0]] * 3)
