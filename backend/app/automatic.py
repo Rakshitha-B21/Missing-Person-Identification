@@ -105,6 +105,8 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
                     qualified=0, ambiguous=0, chunks=0, extra_samples=0)
     best_score = None
     temporal = getattr(encode, "temporal", False)
+    if temporal:
+        from .sface import SCREEN, verified_batches
 
     def compare(batch, extra):
         images = [frame.to_image() for _, _, frame in batch]
@@ -119,6 +121,7 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
         for (number, seconds, _), rgb, group in zip(batch, images, groups, strict=True):
             faces = []
             candidates = []
+            context = []
             for row in group.rows:
                 vector, face = row[:2]
                 quality = row[2] if len(row) > 2 else {}
@@ -127,7 +130,11 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
                 item = dict(quality, score=score, limited=limited,
                             qualifies=not limited and score >= threshold)
                 faces.append(item)
-                if item["qualifies"]:
+                if temporal and item.get("aligned") and not limited and score >= SCREEN:
+                    # Only the in-memory descriptor can be used as context.
+                    context.append((item, None, None, vector))
+                if item["qualifies"] or (temporal and limited and item.get("aligned")
+                                         and score >= threshold):
                     candidates.append((item, face, rgb, vector))
             # Never break a tie between different people by picking a higher score.
             ambiguous = len(candidates) > 1
@@ -136,7 +143,10 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
                     item["qualifies"] = False
             trace = dict(frame=number, seconds=seconds, detected=group.detected,
                          rejected=group.rejected, extra=extra, faces=faces, ambiguous=ambiguous)
-            result.append((trace, candidates[0] if len(candidates) == 1 else None))
+            best = candidates[0] if len(candidates) == 1 else None
+            if not candidates and len(context) == 1:
+                best = context[0]
+            result.append((trace, best))
         return result
 
     def grouped():
@@ -158,7 +168,6 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
             stage = "Checking skipped timestamps" if extra else "Ranking sampled frames"
             update(stage=stage, pass_number=2 if extra else 1, **grouped())
             if temporal:
-                from .sface import verified_batches
                 chunks = verified_batches(video, fpm, compare, threshold, adaptive, exhaustive)
             else:
                 chunks = batches(video, fpm, compare, extra, exhaustive=exhaustive, adaptive=adaptive)
@@ -215,7 +224,6 @@ def analyze(directory, video, encode, threshold, fpm, update, top_k=5, adaptive=
     # A sparse miss must never be presented as a video-wide negative.
     fully_checked = bool(temporal and exhaustive)
     if temporal and outcome == "not_found":
-        from .sface import SCREEN
         if not fully_checked or best_score is None or best_score >= SCREEN:
             outcome = "no_candidates"
     return dict(outcome=outcome, fully_checked=fully_checked, **grouped())

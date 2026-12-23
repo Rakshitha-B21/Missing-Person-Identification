@@ -4,7 +4,7 @@ import threading
 from .face_pipeline import FacePipeline, InvalidMedia, Observations, cosine
 
 
-# OpenCV's LFW retrieval point (DNN face tutorial). Used for scheduling only.
+# OpenCV's LFW screening point can trigger inspection, never a gallery entry.
 SCREEN = .363
 
 
@@ -65,6 +65,68 @@ class SFacePipeline(FacePipeline):
         return groups
 
 
+def overlap(a, b):
+    x, y, r, d = a["box"]
+    u, v, s, t = b["box"]
+    intersection = max(0, min(r, s)-max(x, u)) * max(0, min(d, t)-max(y, v))
+    return intersection / max(1, (r-x)*(d-y) + (s-u)*(t-v) - intersection)
+
+
+def supports_small(small, context, threshold):
+    """Require a nearby larger, aligned observation of the same moving face."""
+    a, b = small[0], context[0]
+    return (0 < abs(a["seconds"] - b["seconds"]) <= .5
+            and overlap(a, b) >= .3 and cosine(small[3], context[3]) >= threshold)
+
+
+def quality_checked(chunks, threshold):
+    # Never write descriptors to the log. Keep at most two small frames while
+    # waiting for a clearer view, plus a descriptor for the last clear view.
+    waiting = []
+    context = None
+    for batch, duration in chunks:
+        output = []
+        for trace, best in batch:
+            now = trace["seconds"]
+            if best is not None:
+                best[0]["seconds"] = now
+            if trace["ambiguous"]:
+                best = context = None
+            if best and not best[0].get("limited") and best[0]["score"] >= SCREEN:
+                context = (best[0], None, None, best[3])
+            hit = best is not None and best[0]["score"] >= threshold
+            small = hit and best[0].get("limited")
+            # Resolve earlier hits first, even across chunk boundaries.
+            remaining = []
+            for old, pending in waiting:
+                if context and supports_small(pending, context, threshold):
+                    output.append((old, pending))
+                elif trace["ambiguous"] or now-old["seconds"] > .5 or (hit and not small):
+                    output.append((old, None))
+                else:
+                    remaining.append((old, pending))
+            waiting = remaining
+            if small:
+                item = best[0]
+                item["qualifies"] = False
+                x, y, r, d = item["box"]
+                width, height = best[2].size
+                if not (item.get("aligned") and 24 <= item["size"] < 32
+                        and 0 < x < r < width and 0 < y < d < height):
+                    output.append((trace, None))
+                    continue
+                if not context or not supports_small(best, context, threshold):
+                    if len(waiting) == 2:
+                        output.append((waiting.pop(0)[0], None))
+                    waiting.append((trace, best))
+                    continue
+            output.append((trace, best if hit else None))
+        if output:
+            yield output, duration
+    if waiting:
+        yield [(trace, None) for trace, _ in waiting], duration
+
+
 def same_track(a, b, threshold):
     """Require two individually qualified faces with consistent appearance and motion."""
     import math
@@ -72,6 +134,10 @@ def same_track(a, b, threshold):
     dt = right["seconds"] - left["seconds"]
     if not 0 < dt <= 1.5:
         return False
+    if left.get("limited") or right.get("limited"):
+        # Near-identical copies of a frozen frame are not independent evidence.
+        return (dt <= .25 and overlap(left, right) >= .5
+                and threshold <= cosine(a[3], b[3]) < 1 - 1e-7)
     x, y, w, h = left["box"]
     xx, yy, ww, hh = right["box"]
     distance = math.hypot(x+w-xx-ww, y+h-yy-hh)/2
@@ -84,22 +150,24 @@ def same_track(a, b, threshold):
 def corroborate(chunks, threshold):
     # At most one unconfirmed full-resolution frame and one previous descriptor.
     pending = previous = None
-    for batch, duration in chunks:
+    for batch, duration in quality_checked(chunks, threshold):
         output = []
         for trace, best in batch:
-            if best is not None:
-                best[0]["seconds"] = trace["seconds"]
             supported = best is not None and previous is not None and same_track(previous, best, threshold)
             if pending and (best or trace["seconds"] - pending[0]["seconds"] > 1.5 or trace["ambiguous"]):
                 old, candidate = pending
                 pending = None
                 candidate[0]["qualifies"] = supported
+                if supported and candidate[0].get("limited"):
+                    candidate[0]["track_supported"] = True
                 output.append((old, candidate if supported else None))
             if best:
                 previous = (best[0], None, None, best[3])
                 if not supported:
                     pending = (trace, best)
                     continue
+                if best[0].get("limited"):
+                    best[0].update(qualifies=True, track_supported=True)
             elif trace["ambiguous"]:
                 previous = None
             output.append((trace, best))

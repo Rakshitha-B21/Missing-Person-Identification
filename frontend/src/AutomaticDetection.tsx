@@ -3,7 +3,7 @@ import {Camera, Download, Search, Video} from "lucide-react";
 import "./automatic.css";
 
 type Headers = {"X-Admin-Key":string};
-type Comparison = {score:number;limited?:boolean;qualifies?:boolean;aligned?:boolean;size?:number;box?:number[]}
+type Comparison = {score:number;limited?:boolean;track_supported?:boolean;qualifies?:boolean;aligned?:boolean;size?:number;box?:number[]}
 type Frame = Comparison & {comparisons?:Comparison[];extra?:boolean;frame:number;seconds:number;score:number;group:number};
 type Job = {embedding?:string;fully_checked?:boolean;fpm:number;adaptive?:boolean;ambiguous?:number;model?:string;device?:string;sha256?:string;detected?:number;limited?:number;rejected?:number;
   max_score?:number;extra_samples?:number;pass_number?:number;reference_quality?:Comparison;quick?:boolean;runtime?:number;setup_seconds?:number;chunks?:number;qualified?:number;usable?:number;top_k?:number;review_only?:boolean;id:string;filename:string;status:string;stage?:string;error?:string;outcome?:string;
@@ -147,7 +147,8 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
     }catch(e){setProblem(e instanceof Error?e.message:"Upload failed.")}
     finally{setSending(false)}
   }
-  const frames=job?(job.frames||[]).filter(f=>f.qualifies&&!f.limited&&f.score>=job.threshold):[];
+  const frames=job?(job.frames||[]).filter(f=>f.qualifies&&f.score>=job.threshold&&
+    (!f.limited||(job.review_only&&job.model==="sface-2021dec.onnx"&&f.aligned&&f.track_supported))):[];
   const url=endpoint+"/"+job?.id;
   const percent=job?.duration?Math.min(99,Math.floor(100*(job.seconds||0)/job.duration)):undefined;
   return <div className="auto-detect">
@@ -213,7 +214,7 @@ export default function AutomaticDetection({api,headers}:{api:string;headers:Hea
       </details>
       {confirmed&&<button className="secondary" onClick={()=>confirmFrame(undefined)}>Undo confirmation for frame {confirmed}</button>}</div></div>
       <div className="auto-gallery">{frames.slice(page*12,page*12+12).map(f=><article key={f.frame}>
-        <small className="auto-badge">{confirmed===f.frame?"Reviewer confirmed":"Unverified candidate"}</small>
+        <small className="auto-badge">{confirmed===f.frame?"Reviewer confirmed":f.limited?"Unverified candidate · Small face":"Unverified candidate"}</small>
         <div className="auto-images"><Evidence url={url} name={"frame-"+f.frame+".png"} headers={headers} alt="Full frame"/>
         <Evidence url={url} name={"crop-"+f.frame+".jpg"} headers={headers} alt="Face crop"/></div>
         <b>{stamp(f.seconds)} · {(job.fpm<=2&&!job.adaptive)||(job.model==="sface-2021dec.onnx"&&!job.fully_checked)?"Sample":"Frame"} {f.frame}</b><p>Group {f.group} · Cosine similarity {f.score.toFixed(4)}</p>

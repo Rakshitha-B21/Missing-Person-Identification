@@ -32,7 +32,10 @@ def exercise(portrait, clip, negative, data, exhaustive=False):
             if present:
                 # Labeled subject is to the left of the backpack wearer in this interval.
                 assert result["outcome"] == "review" and 2 <= len(frames) <= 5
-                assert all(18 <= f["seconds"] <= 21 and f["box"][2] < 400 for f in frames)
+                # The track is visible just before 18 s, including source frames 499/500.
+                assert all(17.8 <= f["seconds"] <= 21 and f["box"][2] < 400 for f in frames)
+                assert all(f["aligned"] and f["score"] >= .5 and f["qualifies"] for f in frames)
+                assert all(not f["limited"] or f["track_supported"] for f in frames)
                 for frame in frames:
                     for name, ext in (("frame", "png"), ("crop", "jpg")):
                         with Image.open(folder / f"{name}-{frame['frame']}.{ext}") as saved:
