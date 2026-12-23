@@ -1,0 +1,27 @@
+.auto-detect{display:grid;gap:18px;color:#ddd;font-size:13px;overflow-wrap:anywhere}
+.auto-detect .panel{padding:22px;min-width:0}
+.auto-detect .auto-inputs,.auto-detect .auto-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:16px}
+.auto-inputs label{position:relative;display:grid;justify-items:center;align-content:center;gap:9px;padding:20px;border:1px dashed #555;border-radius:6px;min-height:145px;text-align:center}
+.auto-inputs input{position:absolute;inset:0;opacity:0;width:100%;cursor:pointer}
+.auto-inputs label:focus-within,.auto-inputs label:hover{border-color:#ddd}
+.auto-detect small,.auto-detect p{color:#aaa;line-height:1.55}
+.auto-row,.auto-summary{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+.auto-row{justify-content:space-between;margin-top:20px}
+.auto-detect select{border:1px solid #444;color:#eee;background:#151515;border-radius:5px;padding:9px;margin-left:6px}
+.auto-detect .secondary{margin:0}
+.auto-detect button:disabled{opacity:.45;cursor:default}
+.auto-detect img{width:100%;aspect-ratio:16/10;object-fit:contain;background:#050505;border-radius:4px}
+.auto-detect .auto-photo,.auto-summary img{width:84px;height:84px;display:block}
+.auto-detect progress{display:block;width:100%;accent-color:#b2dfce;margin:12px 0}
+.auto-gallery article{border:1px solid #333;padding:13px;border-radius:6px;margin-top:15px}
+.auto-images{display:grid;grid-template-columns:2fr 1fr;gap:8px;margin-bottom:15px}
+.auto-images img{height:120px;aspect-ratio:auto}
+.auto-link{display:inline-flex;align-items:center;gap:5px;color:#ddd;font-size:11px;margin-top:8px}
+
+.auto-options{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));margin-top:18px}
+.auto-options label{padding:12px;border:1px solid #333;border-radius:5px;cursor:pointer}
+.auto-options small{display:block;margin:4px 0 0 24px}
+.auto-report{margin:10px 0;color:#ccc;font-size:12px;overflow-wrap:anywhere}
+.auto-report summary{cursor:pointer}
+.auto-summary>div:last-child{min-width:0;flex:1 1 280px}
+.auto-gallery .auto-badge{color:#e4c68f;display:block;margin-bottom:10px}

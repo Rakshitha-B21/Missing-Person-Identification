@@ -1,0 +1,10 @@
+-r requirements.txt
+av>=14
+numpy
+Pillow
+opencv-python
+torch
+torchvision
+retina-face
+tf-keras
+scipy

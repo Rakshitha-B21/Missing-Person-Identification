@@ -1,0 +1,329 @@
+"""Authenticated single-recording review jobs. Heavy dependencies load on demand."""
+import json
+import logging
+import time
+import os
+import re
+import shutil
+import threading
+import uuid
+from functools import lru_cache
+from pathlib import Path
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi.responses import FileResponse
+from .calibration import ROOT, digest
+from .face_pipeline import InvalidMedia, Observations, cosine, encoder
+from .recording import batches
+
+log = logging.getLogger("uvicorn.error")
+worker = threading.Lock()
+instance = uuid.uuid4().hex
+
+
+@lru_cache(maxsize=1)
+def checkpoint_hash(path, size, modified):
+    return digest(path)
+
+
+def profile_file(base, checkpoint):
+    if checkpoint.name == "resnet50_contrastive.pth":
+        return base / "contrastive-cutoff.json"
+    return base / ("metric-cutoff.json" if checkpoint.name == "resnet50_metric.pth" else "pilot-cutoff.json")
+
+
+def profile(base, checkpoint):
+    try:
+        data = json.loads(profile_file(base, checkpoint).read_text(encoding="utf-8"))
+        score = float(data["threshold"])
+        stat = checkpoint.stat()
+        if (0 < score <= 1 and data["accepted_negative"] == 0 and data["accepted_genuine"] > 0
+                and data["sha256"] == checkpoint_hash(checkpoint, stat.st_size, stat.st_mtime_ns)):
+            return score
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    if checkpoint.name == "resnet50_contrastive.pth":
+        raise HTTPException(409, "No passing contrastive profile. Check contrastive-comparison.json.")
+    if checkpoint.name == "resnet50_metric.pth":
+        raise HTTPException(409, "No passing candidate profile. Run python -m backend.app.finetune --verify-only")
+    for filename, label in (("sface-comparison.json", "epoch67"),
+                            ("contrastive-comparison.json", "epoch67_saved_pilot"),
+                            ("pilot-comparison.json", "epoch67_saved_pilot")):
+        try:
+            report = json.loads((base / filename).read_text(encoding="utf-8"))
+            if report[label]["usable"] is False:
+                raise HTTPException(409, "Epoch 67 failed the saved pilot check. No cutoff accepted a genuine match while rejecting all false matches. Repeating the same check will not enable search.")
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    raise HTTPException(409, "Epoch 67 requires a passing calibration profile. For a new pilot run python -m backend.app.verify_epoch67.")
+
+
+def analyze(directory, video, encode, threshold, fpm, update, top_k=25, adaptive=False, diagnostics=False, exhaustive=False):
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(directory / "reference") as raw:
+            if raw.format not in ("JPEG", "PNG", "WEBP") or raw.width * raw.height > 24000000:
+                raise InvalidMedia("Please use a JPG, PNG or WebP under 24 megapixels.")
+            image = ImageOps.exif_transpose(raw).convert("RGB")
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise InvalidMedia("Invalid reference. Choose a readable JPG, PNG or WebP.") from exc
+    query = encode(image, True)
+    if len(query) != 1:
+        raise InvalidMedia("No usable reference face. Choose a closer, clearer photograph.")
+    ref = query[0][0]
+    image.save(directory / "query.jpg", quality=95)
+    reference = query[0][2] if len(query[0]) > 2 else {}
+    records = []
+    counters = dict(samples=0, detected=0, rejected=0, usable=0, limited=0,
+                    qualified=0, chunks=0, extra_samples=0)
+    best_score = None
+
+    def compare(batch, extra):
+        images = [frame.to_image() for _, _, frame in batch]
+        if hasattr(encode, "batch"):
+            groups = encode.batch(images, detail=extra)
+        else:
+            groups = []
+            for image in images:
+                rows = encode(image)
+                groups.append(Observations(rows, len(rows), 0))
+        result = []
+        for (number, seconds, _), rgb, group in zip(batch, images, groups):
+            faces = []
+            best = None
+            for row in group.rows:
+                vector, face = row[:2]
+                quality = row[2] if len(row) > 2 else {}
+                score = cosine(ref, vector)
+                limited = bool(quality.get("limited") or reference.get("limited"))
+                item = dict(quality, score=score, limited=limited,
+                            qualifies=not limited and score >= threshold)
+                faces.append(item)
+                if best is None or priority(item) > priority(best[0]):
+                    best = (item, face, rgb)
+            trace = dict(frame=number, seconds=seconds, detected=group.detected,
+                         rejected=group.rejected, extra=extra, faces=faces)
+            result.append((trace, best))
+        return result
+
+    def priority(item):
+        # Keep qualifying results first. Never boost a raw cosine score.
+        return item["qualifies"], item["score"]
+
+    def grouped():
+        timeline = sorted(records, key=lambda row: row["seconds"])
+        groups = 0
+        previous = None
+        for item in timeline:
+            if previous is None or item["seconds"] - previous > 1.5 * 60 / fpm:
+                groups += 1
+            item["group"] = groups
+            previous = item["seconds"]
+        return dict(frames=[row.copy() for row in records], groups=groups,
+                    max_score=best_score, reference_quality=reference, **counters)
+
+    with (directory / "samples.jsonl").open("w", encoding="utf-8") as audit:
+        for extra in (False, True):
+            if extra and (not adaptive or counters["qualified"]):
+                break
+            stage = "Checking skipped timestamps" if extra else "Ranking sampled frames"
+            for batch, duration in batches(video, fpm, compare, extra, exhaustive=exhaustive):
+                retired = []
+                for trace, best in batch:
+                    audit.write(json.dumps(trace, allow_nan=False) + "\n")
+                    number, seconds = trace["frame"], trace["seconds"]
+                    counters["samples"] += 1
+                    counters["extra_samples"] += int(extra)
+                    counters["detected"] += trace["detected"]
+                    counters["rejected"] += trace["rejected"]
+                    counters["usable"] += len(trace["faces"])
+                    counters["limited"] += sum(row["limited"] for row in trace["faces"])
+                    if best is None:
+                        continue
+                    item, face, rgb = best
+                    score = item["score"]
+                    best_score = score if best_score is None else max(best_score, score)
+                    counters["qualified"] += int(item["qualifies"])
+                    if not item["qualifies"] and not diagnostics:
+                        continue
+                    if len(records) == top_k and (priority(item), -number) <= (
+                            priority(records[-1]), -records[-1]["frame"]):
+                        continue
+                    rgb.save(directory / f"frame-{number}.png", compress_level=2)
+                    face.save(directory / f"crop-{number}.jpg", quality=95)
+                    records.append(dict(item, frame=number, seconds=seconds, extra=extra,
+                                        comparisons=trace["faces"]))
+                    records.sort(key=lambda row: (not row["qualifies"], -row["score"], row["frame"]))
+                    if len(records) > top_k:
+                        retired.append(records.pop()["frame"])
+                audit.flush()
+                counters["chunks"] += 1
+                update(stage=stage, seconds=seconds, duration=duration, pass_number=2 if extra else 1,
+                       **grouped())
+                for number in retired:
+                    for name in (f"frame-{number}.png", f"crop-{number}.jpg"):
+                        try:
+                            (directory / name).unlink(missing_ok=True)
+                        except PermissionError:
+                            log.warning("Frame still open during ranking: %s", name)
+    outcome = "review" if counters["qualified"] else "not_found" if counters["usable"] else "no_faces"
+    return dict(outcome=outcome, **grouped())
+
+
+def routes(api):
+    base = api.DATA_ROOT / "automatic"
+    router = APIRouter(prefix="/api/automatic", dependencies=[Depends(api.require_admin)])
+
+    def config(allow_review=False):
+        choice = os.environ.get("AUTOMATIC_MODEL", "epoch67")
+        if choice not in {"epoch67", "metric", "contrastive"}:
+            raise HTTPException(409, "AUTOMATIC_MODEL must be epoch67, metric or contrastive.")
+        path = ROOT / "checkpoints" / f"resnet50_{choice}.pth"
+        try:
+            return path, profile(api.DATA_ROOT, path), None
+        except HTTPException as failure:
+            if not allow_review or choice != "epoch67" or not path.is_file():
+                raise
+            # An independently checked pair cutoff can only inform unverified review.
+            review = api.DATA_ROOT / "epoch67-review.json"
+            if review.is_file():
+                try:
+                    data = json.loads(review.read_text(encoding="utf-8"))
+                    stat = path.stat()
+                    if (data["source"] == "epoch67-review-v1" and data["review_only"] is True
+                            and data["sha256"] == checkpoint_hash(path, stat.st_size, stat.st_mtime_ns)
+                            and data["development"]["limit"] in (.0001, .001, .01)
+                            and 0 <= data["false_accept_rate"] <= data["development"]["limit"]
+                            and 0 < data["genuine_accept_rate"] <= 1 and 0 < data["threshold"] <= 1
+                            and min(data["heldout_negative"], data["heldout_genuine"]) >= 1000):
+                        return path, data["threshold"], data
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
+                raise HTTPException(409, "Review profile does not match the selected checkpoint or validation data.")
+            # Only use the saved diagnostic row for opt-in, unverified review.
+            try:
+                report = json.loads((api.DATA_ROOT / "sface-comparison.json").read_text(encoding="utf-8"))["epoch67"]
+                if report["usable"] is not False:
+                    raise failure
+                row = next(r for r in report["pilot_only"] if r["cutoff"] == .5)
+                if not (0 < row["genuine_accept_rate"] <= 1 and 0 <= row["false_accept_rate"] <= 1):
+                    raise failure
+            except (OSError, ValueError, TypeError, KeyError, StopIteration):
+                raise failure
+            return path, .5, row
+
+    @router.get("/availability")
+    def availability(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        path, cutoff, pilot = config(allow_review=True)
+        if pilot is not None:
+            return {"threshold": cutoff, "review_only": True, "pilot": pilot}
+        result = {"threshold": cutoff}
+        summary = profile_file(api.DATA_ROOT, path)
+        if summary.is_file():
+            data = json.loads(summary.read_text(encoding="utf-8"))
+            if data.get("heldout_genuine"):
+                result["recall"] = data["accepted_genuine"] / data["heldout_genuine"]
+        return result
+
+    def run(folder, video, path, info):
+        started = time.monotonic()
+        def update(**fields):
+            fields["runtime"] = round(time.monotonic() - started, 2)
+            info.update(fields)
+            api.write_job(folder, info)
+        try:
+            with worker:
+                update(status="processing", stage="Loading detector and ResNet")
+                stat = path.stat()
+                fingerprint = checkpoint_hash(path, stat.st_size, stat.st_mtime_ns)
+                expected = os.getenv("EXPECTED_CHECKPOINT_SHA256", "").strip().lower()
+                if expected and expected != fingerprint:
+                    raise InvalidMedia("Selected checkpoint differs from EXPECTED_CHECKPOINT_SHA256. Check model selection.")
+                current_path, current_threshold, current_review = config(allow_review=info["review_only"])
+                if (current_path != path or current_threshold != info["threshold"] or
+                        (current_review is not None) != info["review_only"]):
+                    raise InvalidMedia("The checkpoint or calibration changed. Reload and retry.")
+                encode = encoder(path, (stat.st_size, stat.st_mtime_ns, fingerprint),
+                                 api.DATA_ROOT if info["quick"] else None)
+                update(stage="Checking reference", model=path.name, sha256=fingerprint,
+                       device=str(getattr(encode, "device", "unknown")), setup_seconds=round(time.monotonic()-started, 2))
+                result = analyze(folder, video, encode, info["threshold"], info["fpm"], update, info["top_k"],
+                                 info["adaptive"], info["diagnostics"], info["exhaustive"])
+                if info["review_only"] and result["outcome"] == "not_found":
+                    result["outcome"] = "no_candidates"
+                update(status="completed", device=str(getattr(encode, "device", "unknown")), **result)
+        except Exception as exc:
+            log.exception("Automatic job %s failed", folder.name)
+            message = "Processing failed. Check the recording, model dependencies and server log."
+            if isinstance(exc, InvalidMedia):
+                message = str(exc)
+            elif isinstance(exc, ImportError):
+                message = "Missing model or video libraries. Install the automatic detection requirements."
+            update(status="failed", error=message)
+        finally:
+            video.unlink(missing_ok=True)
+            (folder / "reference").unlink(missing_ok=True)
+
+    @router.post("", status_code=202)
+    async def start(tasks: BackgroundTasks, query_image: UploadFile = File(...),
+                    video: UploadFile = File(...), fpm: int = Query(10), review_only: bool = Query(False),
+                    top_k: int = Query(25, ge=1, le=100), quick: bool = Query(False),
+                    adaptive: bool = Query(False), diagnostics: bool = Query(False),
+                    exhaustive: bool = Query(False)):
+        if quick and not review_only:
+            raise HTTPException(422, "Fast scan requires unverified candidate review.")
+        if fpm not in (1, 5, 10, 15, 30, 60, 120):
+            raise HTTPException(422, "Choose 1, 5, 10, 15, 30, 60 or 120 frames per minute.")
+        path, threshold, pilot = config(allow_review=review_only)
+        if review_only and pilot is None:
+            raise HTTPException(409, "Search configuration changed. Refresh before starting.")
+        folder = base / uuid.uuid4().hex
+        folder.mkdir(mode=0o700, parents=True)
+        source = folder / "recording"
+        try:
+            await api.save_upload(query_image, folder / "reference", {".jpg", ".jpeg", ".png", ".webp"}, api.MAX_IMAGE_BYTES)
+            await api.save_upload(video, source, {".avi", ".mp4", ".mov", ".mkv", ".webm"}, api.MAX_VIDEO_BYTES)
+            info = dict(id=folder.name, instance=instance, status="queued", filename=Path(video.filename.replace(chr(92), "/")).name,
+                        threshold=threshold, fpm=fpm, quick=quick, top_k=top_k,
+                        adaptive=adaptive or exhaustive, diagnostics=diagnostics, exhaustive=exhaustive,
+                        samples=0, review_only=review_only)
+            api.write_job(folder, info)
+            tasks.add_task(run, folder, source, path, info.copy())
+            return info
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+
+    def read(job_id):
+        if not re.fullmatch("[a-f0-9]{32}", job_id):
+            raise HTTPException(404, "Unknown search.")
+        folder = base / job_id
+        try:
+            return folder, json.loads((folder / "job.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise HTTPException(404, "Unknown search.")
+
+    @router.get("/{job_id}")
+    def status(job_id: str, response: Response):
+        response.headers["Cache-Control"] = "private, no-store"
+        job = read(job_id)[1]
+        if job["status"] in ("processing", "queued") and job.get("instance") != instance:
+            job.update(status="failed", error="Search interrupted by a server restart. Please resubmit.")
+        return job
+
+    @router.get("/{job_id}/{name}")
+    def media(job_id: str, name: str):
+        folder, job = read(job_id)
+        if name == "samples.jsonl" and job["status"] == "completed" and (folder / name).is_file():
+            return FileResponse(folder / name, filename="samples.jsonl", media_type="application/x-ndjson",
+                                headers={"Cache-Control": "private, no-store"})
+        if (job["status"] not in {"completed", "processing"} or
+                (name != "query.jpg" and name not in {item for row in job.get("frames", [])
+                 for item in (f"frame-{row['frame']}.png", f"crop-{row['frame']}.jpg")}) or
+                not re.fullmatch(r"query\.jpg|frame-\d+\.png|crop-\d+\.jpg", name)
+                or not (folder / name).is_file()):
+            raise HTTPException(404, "Unavailable evidence.")
+        return FileResponse(folder / name, headers={"Cache-Control": "private, no-store"})
+
+    return router

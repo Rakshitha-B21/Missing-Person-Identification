@@ -308,3 +308,114 @@ overwrite an existing folder. The evaluation uses that folder.
 Face embeddings and face images are sensitive biometric data. Use this project
 only with appropriate authorization and safeguards. Similarity rankings are
 investigative candidates for review, not proof of identity.
+
+
+## Privacy and security hardening (prototype)
+
+The web console now issues a signed, HTTP-only, SameSite=Strict evidence cookie
+on successful verification of the server-side administrator key. The cookie
+expires after one hour and is scoped to evidence requests; it does not grant
+access to the JSON API. Browser sign-out asks the server to clear the cookie
+and clears the local reference, recording, and key state. If the server is
+unreachable during sign-out, the cookie may remain valid until expiration.
+Expired sessions require a fresh sign-in. The administrator key is no longer
+stored in browser session storage.
+
+Use the same hostname for the frontend and backend during local development
+(for example, localhost for both). For non-loopback deployment, HTTPS is
+required; the cookie is marked Secure on HTTPS. Configure a trusted reverse
+proxy so FastAPI correctly sees the HTTPS scheme.
+
+Evidence responses are not cacheable, and job status responses exclude raw
+process logs, internal storage paths, and detailed processing errors. The
+underlying records still contain those values; restrict local storage access.
+
+This patch does not change biometric processing, model evaluation, or
+identity-ranking behavior. The underlying research prototype remains
+unvalidated; do not use its rankings as operational identity decisions.
+
+### Run privacy regression tests (no real footage required)
+
+With the backend Python environment active, from the repository root:
+
+```bash
+python -m pip install -r backend/requirements-dev.txt
+python -m unittest discover -s backend/tests -v
+```
+
+The tests use temporary directories and a synthetic text fixture. No models,
+reference photos, recordings, or biometric datasets are loaded.
+
+### Remaining privacy limitations
+
+- A shared administrator key is not a per-user identity or a case-level access-control system.
+- A copied signed evidence cookie cannot be individually revoked; key rotation
+  or expiration invalidates it. A production system would require revocable,
+  per-user sessions and audited access.
+- Retention, deletion, and audit policy still need implementation.
+- Review all previously committed test output and example images before making
+  the repository public. Do not commit identifiable images, recordings, or
+  biometric artifacts without proper consent and authorization.
+- Restrict any demonstration to synthetic or explicitly consented educational
+  data and human-reviewed, non-operational workflows.
+
+## Manual footage review
+
+The TRACE console opens in **Manual review** after administrator login. This
+mode lets a reviewer open a local recording, use playback or seek by a
+selectable interval, bookmark a displayed frame, and record observations.
+The reviewer can download bookmarked images and a JSON file of timestamps, observations, and manual review status.
+
+The recording and bookmarks stay in the browser memory. They are not uploaded,
+face-matched, or written to backend storage. Changing tabs within the console
+preserves the review session; signing out or reloading clears it. Download
+any needed evidence before leaving the session. Bookmarked images are
+browser-generated JPEG previews with a maximum dimension of 1280 pixels;
+retain original recordings separately for forensic use. Timestamps are
+elapsed video playback positions rather than wall-clock camera times.
+
+The mode does not require `MINIMUM_SIMILARITY`, a model checkpoint, or FFmpeg.
+Playback depends on the codecs supported by the user's browser. MP4 and WebM
+are recommended. Marking review complete records a manual workflow state;
+having zero bookmarks does not establish that a person is absent from the
+recording.
+
+For Windows local development, run from the project root (assuming your
+administrator key is configured in the existing `backend/.env`):
+
+```powershell
+python -m uvicorn backend.app.main:app --reload --env-file backend/.env --port 8000
+```
+
+In a second terminal:
+
+```powershell
+cd frontend
+npm install
+npm run dev -- --port 5173 --strictPort
+```
+
+Open `http://localhost:5173`, authenticate, and select **Manual review**.
+The experimental biometric search remains separate and unvalidated.
+
+### Manual review integration test
+
+With Python backend dependencies, Playwright, Chromium, FFmpeg, and the
+frontend npm dependencies installed, the following test starts isolated
+development servers and generates a synthetic test pattern:
+
+```powershell
+python frontend/tests/manual_review_smoke.py
+```
+
+It exercises login, local playback, seeking, frame capture, image and report
+downloads, manual completion with zero bookmarks, tab navigation, and logout
+without uploading a recording. An optional `CHROMIUM_PATH` environment
+variable points to an existing Chromium executable.
+
+The experimental-search page first checks its authenticated configuration
+status before showing file upload controls. A missing setting or unreachable
+backend blocks uploads and offers direct access to Manual review. A present
+setting is only a configuration check; it does not establish model accuracy
+or validate biometric identification. The manual review mode never depends
+on this setting.
